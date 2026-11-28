@@ -846,6 +846,11 @@ extern "C" fn ui_application_main(
                     let d_did = pear_libobjc::message::lookup_for_send(del, sel_did);
                     let f_did: extern "C" fn(Id, Sel, Id, Id) -> bool = std::mem::transmute(d_did.imp);
                     let _ = f_did(d_did.receiver, sel_did, app, std::ptr::null_mut());
+                    pear_foundation::post_notification(
+                        "UIApplicationDidFinishLaunchingNotification",
+                        app,
+                        std::ptr::null_mut(),
+                    );
                     let mut became_active_via_scene = false;
                     if let Some(scene_del_name) = scene_delegate_class_from_bundle() {
                         if let Some(scene_del_cls) = objc_rt::class_named(&scene_del_name) {
@@ -6980,7 +6985,6 @@ pub fn plan_execution(data: &[u8]) -> Option<pear_jit::ExecutionPlan> {
 
 /// Maps, fixes up, registers ObjC/Foundation metadata, calls `+load`, and runs
 /// C/C++ initializers for an arm64 Mach-O image.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn stub_third_party_sdks() {
     if std::env::var("PEAR_DISABLE_AD_SDKS").as_deref() == Ok("0") {
         return;
@@ -6990,8 +6994,12 @@ fn stub_third_party_sdks() {
     let targets: &[(&str, &[&str])] = &[
         ("FIRApp", &["configure", "configureWithOptions:", "configureWithName:options:", "defaultApp", "appNamed:"]),
         ("FIRConfiguration", &["sharedInstance"]),
+        ("FIRAnalyticsConfiguration", &["sharedInstance"]),
+        ("FIRInstallations", &["installations", "installationsWithApp:"]),
         ("FIRRemoteConfig", &["remoteConfig", "remoteConfigWithApp:"]),
         ("FIRAnalytics", &["setAnalyticsCollectionEnabled:", "logEventWithName:parameters:", "setUserPropertyString:forName:", "appInstanceID"]),
+        ("APMAnalytics", &["startWithAppID:origin:options:", "sharedInstance"]),
+        ("GULAppDelegateSwizzler", &["proxyOriginalDelegateIncludingAPNSMethods", "registerAppDelegateInterceptor:"]),
         ("ALSdk", &["shared", "sharedWithKey:", "sharedWithKey:settings:"]),
         ("GADMobileAds", &["sharedInstance"]),
         ("UnityAds", &["initialize:", "initialize:testMode:", "initialize:testMode:initializationDelegate:", "isInitialized"]),
@@ -7010,6 +7018,14 @@ fn stub_third_party_sdks() {
                 );
             }
         }
+        if let Some(cls) = objc_rt::class_named("FIRAnalyticsConfiguration") {
+            let _ = pear_libobjc::reflection::class_replace_method(
+                cls,
+                objc_rt::sel("setAnalyticsCollectionEnabled:persistSetting:"),
+                noop_method as Imp,
+                c"v@:BB".as_ptr(),
+            );
+        }
     }
 }
 
@@ -7021,7 +7037,6 @@ pub fn load_and_boot(
     let image = pear_dyld::load(data, &resolve_symbol, options)?;
     register_loaded_image(&image, "PearGuest");
     let report = unsafe { pear_libobjc::register_image(&image) };
-    #[cfg(target_os = "linux")]
     stub_third_party_sdks();
     unsafe {
         pear_libobjc::call_load_methods(&image);
@@ -7064,7 +7079,6 @@ pub fn load_bundle_and_boot(
         total.unrealized.extend(report.unrealized);
     }
 
-    #[cfg(target_os = "linux")]
     stub_third_party_sdks();
 
     unsafe {

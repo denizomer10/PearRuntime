@@ -31,7 +31,7 @@ const UNOWNED_SHIFT: u32 = 32;
 const UNOWNED_MASK: u64 = 0x7FFF_FFFF << 32;
 const DEALLOCATING_BIT: u64 = 1u64 << 63;
 
-/// Empty Swift collection singleton storage (`HeapObject` + 3 pointer words).
+/// Empty Swift collection singleton storage (`HeapObject` + header/bitmap tail).
 #[repr(C)]
 pub struct EmptySingletonStorage {
     pub isa: *const ClassT,
@@ -39,6 +39,7 @@ pub struct EmptySingletonStorage {
     pub count: usize,
     pub capacity_and_flags: usize,
     pub reserved: usize,
+    pub tail: [usize; 6],
 }
 unsafe impl Sync for EmptySingletonStorage {}
 
@@ -68,6 +69,7 @@ pub static EMPTY_ARRAY_STORAGE: EmptySingletonStorage = EmptySingletonStorage {
     count: 0,
     capacity_and_flags: 0,
     reserved: 0,
+    tail: [0; 6],
 };
 
 pub static EMPTY_DICTIONARY_SINGLETON: EmptySingletonStorage = EmptySingletonStorage {
@@ -76,6 +78,7 @@ pub static EMPTY_DICTIONARY_SINGLETON: EmptySingletonStorage = EmptySingletonSto
     count: 0,
     capacity_and_flags: 0,
     reserved: 0,
+    tail: [0; 6],
 };
 
 pub static EMPTY_SET_SINGLETON: EmptySingletonStorage = EmptySingletonStorage {
@@ -84,6 +87,7 @@ pub static EMPTY_SET_SINGLETON: EmptySingletonStorage = EmptySingletonStorage {
     count: 0,
     capacity_and_flags: 0,
     reserved: 0,
+    tail: [0; 6],
 };
 
 #[repr(C)]

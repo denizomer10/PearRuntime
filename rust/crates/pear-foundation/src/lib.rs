@@ -1936,6 +1936,454 @@ extern "C" fn dict_set(this: Id, _: Sel, val: Id, key: Id) {
     }
 }
 
+unsafe fn invoke_arr_enum_block(block: Id, elem: Id, idx: usize, stop: &mut bool) {
+    if block.is_null() {
+        return;
+    }
+    let blk = block as *const c_void;
+    let layout = &*(blk as *const pear_libobjc::blocks::BlockLayout);
+    if !layout.invoke.is_null() {
+        let f: extern "C" fn(*const c_void, Id, usize, *mut bool) =
+            std::mem::transmute(layout.invoke);
+        f(blk, elem, idx, stop as *mut bool);
+    }
+}
+
+extern "C" fn arr_enumerate_opts(this: Id, _: Sel, opts: usize, block: Id) {
+    if this.is_null() || block.is_null() {
+        return;
+    }
+    let items: Vec<usize> = match store().lock().unwrap().get(&(this as usize)) {
+        Some(Backing::Arr(v)) => v.clone(),
+        _ => return,
+    };
+    let reverse = (opts & 2) != 0;
+    let mut stop = false;
+    if reverse {
+        for (idx, &p) in items.iter().enumerate().rev() {
+            unsafe { invoke_arr_enum_block(block, p as Id, idx, &mut stop) };
+            if stop {
+                break;
+            }
+        }
+    } else {
+        for (idx, &p) in items.iter().enumerate() {
+            unsafe { invoke_arr_enum_block(block, p as Id, idx, &mut stop) };
+            if stop {
+                break;
+            }
+        }
+    }
+}
+
+extern "C" fn arr_enumerate(this: Id, cmd: Sel, block: Id) {
+    arr_enumerate_opts(this, cmd, 0, block);
+}
+
+extern "C" fn arr_index_of_passing(this: Id, _: Sel, block: Id) -> usize {
+    if this.is_null() || block.is_null() {
+        return usize::MAX;
+    }
+    let items: Vec<usize> = match store().lock().unwrap().get(&(this as usize)) {
+        Some(Backing::Arr(v)) => v.clone(),
+        _ => return usize::MAX,
+    };
+    let blk = block as *const c_void;
+    let layout = unsafe { &*(blk as *const pear_libobjc::blocks::BlockLayout) };
+    if layout.invoke.is_null() {
+        return usize::MAX;
+    }
+    let f: extern "C" fn(*const c_void, Id, usize, *mut bool) -> bool =
+        unsafe { std::mem::transmute(layout.invoke) };
+    let mut stop = false;
+    for (idx, &p) in items.iter().enumerate() {
+        let hit = f(blk, p as Id, idx, &mut stop as *mut bool);
+        if hit {
+            return idx;
+        }
+        if stop {
+            break;
+        }
+    }
+    usize::MAX
+}
+
+extern "C" fn dict_enumerate_opts(this: Id, _: Sel, _opts: usize, block: Id) {
+    if this.is_null() || block.is_null() {
+        return;
+    }
+    let entries: Vec<(String, usize)> = match store().lock().unwrap().get(&(this as usize)) {
+        Some(Backing::Dict(m)) => m.iter().map(|(k, &v)| (k.clone(), v)).collect(),
+        _ => return,
+    };
+    let blk = block as *const c_void;
+    let layout = unsafe { &*(blk as *const pear_libobjc::blocks::BlockLayout) };
+    if layout.invoke.is_null() {
+        return;
+    }
+    let f: extern "C" fn(*const c_void, Id, Id, *mut bool) =
+        unsafe { std::mem::transmute(layout.invoke) };
+    let mut stop = false;
+    for (k, v) in entries {
+        let k_id = nsstring_from_rust(&k);
+        f(blk, k_id, v as Id, &mut stop as *mut bool);
+        if stop {
+            break;
+        }
+    }
+}
+
+extern "C" fn dict_enumerate(this: Id, cmd: Sel, block: Id) {
+    dict_enumerate_opts(this, cmd, 0, block);
+}
+
+// ---- NSObject (NSKeyValueCoding) -------------------------------------------
+
+fn kvc_strip_qualifiers(enc: &str) -> &str {
+    enc.trim_start_matches(['r', 'n', 'N', 'o', 'O', 'R', 'V'])
+}
+
+fn kvc_is_null_obj(val: Id) -> bool {
+    val.is_null() || unsafe { runtime::object_class(val) == NSNULL_CLASS.ptr() }
+}
+
+fn kvc_capitalize_first(s: &str) -> String {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut out = first.to_uppercase().to_string();
+    out.push_str(chars.as_str());
+    out
+}
+
+fn kvc_val_to_i64(val: Id) -> i64 {
+    if kvc_is_null_obj(val) {
+        return 0;
+    }
+    match store().lock().unwrap().get(&(val as usize)) {
+        Some(Backing::NumI64(v)) => *v,
+        Some(Backing::NumF64(v)) => *v as i64,
+        Some(Backing::NumBool(b)) => *b as i64,
+        Some(Backing::Str(s)) => {
+            let t = s.trim();
+            t.parse::<i64>()
+                .unwrap_or_else(|_| t.parse::<f64>().map(|f| f as i64).unwrap_or(0))
+        }
+        _ => 0,
+    }
+}
+
+fn kvc_val_to_f64(val: Id) -> f64 {
+    if kvc_is_null_obj(val) {
+        return 0.0;
+    }
+    match store().lock().unwrap().get(&(val as usize)) {
+        Some(Backing::NumI64(v)) => *v as f64,
+        Some(Backing::NumF64(v)) => *v,
+        Some(Backing::NumBool(b)) => if *b { 1.0 } else { 0.0 },
+        Some(Backing::Str(s)) => s.trim().parse::<f64>().unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+fn kvc_val_to_bool(val: Id) -> bool {
+    if kvc_is_null_obj(val) {
+        return false;
+    }
+    match store().lock().unwrap().get(&(val as usize)) {
+        Some(Backing::NumBool(b)) => *b,
+        Some(Backing::NumI64(v)) => *v != 0,
+        Some(Backing::NumF64(v)) => *v != 0.0,
+        Some(Backing::Str(s)) => {
+            let t = s.trim();
+            t.eq_ignore_ascii_case("true")
+                || t.eq_ignore_ascii_case("yes")
+                || t.parse::<i64>().is_ok_and(|n| n != 0)
+        }
+        _ => false,
+    }
+}
+
+fn kvc_method_arg_enc(m: pear_libobjc::reflection::MethodHandle, arg_idx: u32) -> String {
+    let mut buf = [0 as c_char; 32];
+    unsafe {
+        pear_libobjc::reflection::method_get_argument_type(m, arg_idx, buf.as_mut_ptr(), buf.len());
+        CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()
+    }
+}
+
+fn kvc_method_ret_enc(m: pear_libobjc::reflection::MethodHandle) -> String {
+    let mut buf = [0 as c_char; 32];
+    unsafe {
+        pear_libobjc::reflection::method_get_return_type(m, buf.as_mut_ptr(), buf.len());
+        CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()
+    }
+}
+
+extern "C" fn kvc_set_value_for_key(this: Id, _: Sel, val: Id, key: Id) {
+    if this.is_null() {
+        return;
+    }
+    let Some(k) = rust_str_from_nsstring(key).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let cap = kvc_capitalize_first(&k);
+    let cls = unsafe { runtime::object_class(this) };
+    if cls.is_null() {
+        return;
+    }
+    let setter_name = format!("set{cap}:");
+    let s_set = sel(&setter_name);
+    let m = unsafe { pear_libobjc::reflection::class_get_instance_method(cls, s_set) };
+    if !m.is_null() {
+        let enc = kvc_method_arg_enc(m, 2);
+        let ty = kvc_strip_qualifiers(&enc).as_bytes().first().copied().unwrap_or(b'@');
+        let d = pear_libobjc::message::lookup_for_send(this, s_set);
+        unsafe {
+            match ty {
+                b'B' => {
+                    let f: extern "C" fn(Id, Sel, i8) = std::mem::transmute(d.imp);
+                    f(d.receiver, s_set, kvc_val_to_bool(val) as i8);
+                }
+                b'c' | b'C' => {
+                    let f: extern "C" fn(Id, Sel, i8) = std::mem::transmute(d.imp);
+                    f(d.receiver, s_set, kvc_val_to_i64(val) as i8);
+                }
+                b's' | b'S' | b'i' | b'I' => {
+                    let f: extern "C" fn(Id, Sel, i32) = std::mem::transmute(d.imp);
+                    f(d.receiver, s_set, kvc_val_to_i64(val) as i32);
+                }
+                b'l' | b'L' | b'q' | b'Q' => {
+                    let f: extern "C" fn(Id, Sel, i64) = std::mem::transmute(d.imp);
+                    f(d.receiver, s_set, kvc_val_to_i64(val));
+                }
+                b'f' => {
+                    let f: extern "C" fn(Id, Sel, f32) = std::mem::transmute(d.imp);
+                    f(d.receiver, s_set, kvc_val_to_f64(val) as f32);
+                }
+                b'd' => {
+                    let f: extern "C" fn(Id, Sel, f64) = std::mem::transmute(d.imp);
+                    f(d.receiver, s_set, kvc_val_to_f64(val));
+                }
+                _ => {
+                    let obj_arg = if kvc_is_null_obj(val) { std::ptr::null_mut() } else { val };
+                    let f: extern "C" fn(Id, Sel, Id) = std::mem::transmute(d.imp);
+                    f(d.receiver, s_set, obj_arg);
+                }
+            }
+        }
+        return;
+    }
+
+    for ivar_name in [format!("_{k}"), format!("_is{cap}"), k.clone(), format!("is{cap}")] {
+        if let Ok(c_name) = CString::new(ivar_name.as_str()) {
+            let iv = unsafe {
+                pear_libobjc::reflection::class_get_instance_variable(cls, c_name.as_ptr())
+            };
+            if !iv.is_null() {
+                unsafe {
+                    let off = pear_libobjc::reflection::ivar_get_offset(iv);
+                    let enc_ptr = pear_libobjc::reflection::ivar_get_type_encoding(iv);
+                    let enc = if enc_ptr.is_null() {
+                        "@"
+                    } else {
+                        CStr::from_ptr(enc_ptr).to_str().unwrap_or("@")
+                    };
+                    let ty = kvc_strip_qualifiers(enc).as_bytes().first().copied().unwrap_or(b'@');
+                    let ptr = (this as *mut u8).offset(off);
+                    match ty {
+                        b'B' => *(ptr as *mut u8) = kvc_val_to_bool(val) as u8,
+                        b'c' | b'C' => *(ptr as *mut i8) = kvc_val_to_i64(val) as i8,
+                        b's' | b'S' => *(ptr as *mut i16) = kvc_val_to_i64(val) as i16,
+                        b'i' | b'I' => *(ptr as *mut i32) = kvc_val_to_i64(val) as i32,
+                        b'l' | b'L' | b'q' | b'Q' => *(ptr as *mut i64) = kvc_val_to_i64(val),
+                        b'f' => *(ptr as *mut f32) = kvc_val_to_f64(val) as f32,
+                        b'd' => *(ptr as *mut f64) = kvc_val_to_f64(val),
+                        _ => {
+                            let slot = ptr as *mut Id;
+                            let old = *slot;
+                            let next = if kvc_is_null_obj(val) {
+                                std::ptr::null_mut()
+                            } else {
+                                retain(val)
+                            };
+                            *slot = next;
+                            if !old.is_null() {
+                                release(old);
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    let s_undef = sel("setValue:forUndefinedKey:");
+    let d = pear_libobjc::message::lookup_for_send(this, s_undef);
+    let f: extern "C" fn(Id, Sel, Id, Id) = unsafe { std::mem::transmute(d.imp) };
+    f(d.receiver, s_undef, val, key);
+}
+
+extern "C" fn kvc_value_for_key(this: Id, _: Sel, key: Id) -> Id {
+    if this.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Some(k) = rust_str_from_nsstring(key).filter(|s| !s.is_empty()) else {
+        return std::ptr::null_mut();
+    };
+    let cap = kvc_capitalize_first(&k);
+    let cls = unsafe { runtime::object_class(this) };
+    if cls.is_null() {
+        return std::ptr::null_mut();
+    }
+    for getter in [k.clone(), format!("is{cap}")] {
+        let s_get = sel(&getter);
+        let m = unsafe { pear_libobjc::reflection::class_get_instance_method(cls, s_get) };
+        if !m.is_null() {
+            let enc = kvc_method_ret_enc(m);
+            let ty = kvc_strip_qualifiers(&enc).as_bytes().first().copied().unwrap_or(b'@');
+            let d = pear_libobjc::message::lookup_for_send(this, s_get);
+            return unsafe {
+                match ty {
+                    b'B' => {
+                        let f: extern "C" fn(Id, Sel) -> bool = std::mem::transmute(d.imp);
+                        alloc_with_backing(NSNUMBER_CLASS.ptr(), Backing::NumBool(f(d.receiver, s_get)))
+                    }
+                    b'c' | b'C' => {
+                        let f: extern "C" fn(Id, Sel) -> i8 = std::mem::transmute(d.imp);
+                        alloc_with_backing(NSNUMBER_CLASS.ptr(), Backing::NumI64(f(d.receiver, s_get) as i64))
+                    }
+                    b's' | b'S' | b'i' | b'I' => {
+                        let f: extern "C" fn(Id, Sel) -> i32 = std::mem::transmute(d.imp);
+                        alloc_with_backing(NSNUMBER_CLASS.ptr(), Backing::NumI64(f(d.receiver, s_get) as i64))
+                    }
+                    b'l' | b'L' | b'q' | b'Q' => {
+                        let f: extern "C" fn(Id, Sel) -> i64 = std::mem::transmute(d.imp);
+                        alloc_with_backing(NSNUMBER_CLASS.ptr(), Backing::NumI64(f(d.receiver, s_get)))
+                    }
+                    b'f' => {
+                        let f: extern "C" fn(Id, Sel) -> f32 = std::mem::transmute(d.imp);
+                        alloc_with_backing(NSNUMBER_CLASS.ptr(), Backing::NumF64(f(d.receiver, s_get) as f64))
+                    }
+                    b'd' => {
+                        let f: extern "C" fn(Id, Sel) -> f64 = std::mem::transmute(d.imp);
+                        alloc_with_backing(NSNUMBER_CLASS.ptr(), Backing::NumF64(f(d.receiver, s_get)))
+                    }
+                    b'v' => std::ptr::null_mut(),
+                    _ => {
+                        let f: extern "C" fn(Id, Sel) -> Id = std::mem::transmute(d.imp);
+                        f(d.receiver, s_get)
+                    }
+                }
+            };
+        }
+    }
+
+    for ivar_name in [format!("_{k}"), format!("_is{cap}"), k.clone(), format!("is{cap}")] {
+        if let Ok(c_name) = CString::new(ivar_name.as_str()) {
+            let iv = unsafe {
+                pear_libobjc::reflection::class_get_instance_variable(cls, c_name.as_ptr())
+            };
+            if !iv.is_null() {
+                unsafe {
+                    let off = pear_libobjc::reflection::ivar_get_offset(iv);
+                    let enc_ptr = pear_libobjc::reflection::ivar_get_type_encoding(iv);
+                    let enc = if enc_ptr.is_null() {
+                        "@"
+                    } else {
+                        CStr::from_ptr(enc_ptr).to_str().unwrap_or("@")
+                    };
+                    let ty = kvc_strip_qualifiers(enc).as_bytes().first().copied().unwrap_or(b'@');
+                    let ptr = (this as *const u8).offset(off);
+                    return match ty {
+                        b'B' => alloc_with_backing(NSNUMBER_CLASS.ptr(), Backing::NumBool(*(ptr as *const u8) != 0)),
+                        b'c' | b'C' => alloc_with_backing(NSNUMBER_CLASS.ptr(), Backing::NumI64(*(ptr as *const i8) as i64)),
+                        b's' | b'S' => alloc_with_backing(NSNUMBER_CLASS.ptr(), Backing::NumI64(*(ptr as *const i16) as i64)),
+                        b'i' | b'I' => alloc_with_backing(NSNUMBER_CLASS.ptr(), Backing::NumI64(*(ptr as *const i32) as i64)),
+                        b'l' | b'L' | b'q' | b'Q' => alloc_with_backing(NSNUMBER_CLASS.ptr(), Backing::NumI64(*(ptr as *const i64))),
+                        b'f' => alloc_with_backing(NSNUMBER_CLASS.ptr(), Backing::NumF64(*(ptr as *const f32) as f64)),
+                        b'd' => alloc_with_backing(NSNUMBER_CLASS.ptr(), Backing::NumF64(*(ptr as *const f64))),
+                        _ => *(ptr as *const Id),
+                    };
+                }
+            }
+        }
+    }
+
+    let s_undef = sel("valueForUndefinedKey:");
+    let d = pear_libobjc::message::lookup_for_send(this, s_undef);
+    let f: extern "C" fn(Id, Sel, Id) -> Id = unsafe { std::mem::transmute(d.imp) };
+    f(d.receiver, s_undef, key)
+}
+
+extern "C" fn kvc_value_for_key_path(this: Id, _: Sel, key_path: Id) -> Id {
+    if this.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Some(kp) = rust_str_from_nsstring(key_path).filter(|s| !s.is_empty()) else {
+        return std::ptr::null_mut();
+    };
+    let s_vfk = sel("valueForKey:");
+    let mut cur = this;
+    for seg in kp.split('.') {
+        if cur.is_null() {
+            return std::ptr::null_mut();
+        }
+        let seg_id = nsstring_from_rust(seg);
+        let d = pear_libobjc::message::lookup_for_send(cur, s_vfk);
+        let f: extern "C" fn(Id, Sel, Id) -> Id = unsafe { std::mem::transmute(d.imp) };
+        cur = f(d.receiver, s_vfk, seg_id);
+    }
+    cur
+}
+
+extern "C" fn kvc_set_value_for_key_path(this: Id, _: Sel, val: Id, key_path: Id) {
+    if this.is_null() {
+        return;
+    }
+    let Some(kp) = rust_str_from_nsstring(key_path).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    if let Some((prefix, last)) = kp.rsplit_once('.') {
+        let prefix_id = nsstring_from_rust(prefix);
+        let target = kvc_value_for_key_path(this, sel("valueForKeyPath:"), prefix_id);
+        if !target.is_null() {
+            let s_set = sel("setValue:forKey:");
+            let d = pear_libobjc::message::lookup_for_send(target, s_set);
+            let f: extern "C" fn(Id, Sel, Id, Id) = unsafe { std::mem::transmute(d.imp) };
+            f(d.receiver, s_set, val, nsstring_from_rust(last));
+        }
+    } else {
+        let s_set = sel("setValue:forKey:");
+        let d = pear_libobjc::message::lookup_for_send(this, s_set);
+        let f: extern "C" fn(Id, Sel, Id, Id) = unsafe { std::mem::transmute(d.imp) };
+        f(d.receiver, s_set, val, key_path);
+    }
+}
+
+extern "C" fn kvc_set_values_for_keys_with_dict(this: Id, _: Sel, dict: Id) {
+    if this.is_null() || dict.is_null() {
+        return;
+    }
+    let Some(entries) = nsdict_entries(dict) else {
+        return;
+    };
+    let s_set = sel("setValue:forKey:");
+    for (k, v) in entries {
+        let d = pear_libobjc::message::lookup_for_send(this, s_set);
+        let f: extern "C" fn(Id, Sel, Id, Id) = unsafe { std::mem::transmute(d.imp) };
+        f(d.receiver, s_set, v, nsstring_from_rust(&k));
+    }
+}
+
+extern "C" fn kvc_value_for_undefined_key(_this: Id, _: Sel, _key: Id) -> Id {
+    std::ptr::null_mut()
+}
+
+extern "C" fn kvc_set_value_for_undefined_key(_this: Id, _: Sel, _val: Id, _key: Id) {}
+
 // ---- NSData / NSMutableData ------------------------------------------------
 
 extern "C" fn data_with_bytes(cls: Id, _: Sel, bytes: *const u8, len: usize) -> Id {
@@ -3122,6 +3570,25 @@ pub fn init_foundation() {
     ONCE.call_once(|| {
         pear_libobjc::object::init_runtime();
         let i = |f: *const ()| f as Imp;
+        unsafe {
+            let ns_obj = NSOBJECT_CLASS.ptr();
+            for &(name, imp_fn, sig) in &[
+                ("valueForKey:", kvc_value_for_key as *const (), c"@@:@".as_ptr()),
+                ("setValue:forKey:", kvc_set_value_for_key as *const (), c"v@:@@".as_ptr()),
+                ("valueForKeyPath:", kvc_value_for_key_path as *const (), c"@@:@".as_ptr()),
+                ("setValue:forKeyPath:", kvc_set_value_for_key_path as *const (), c"v@:@@".as_ptr()),
+                ("setValuesForKeysWithDictionary:", kvc_set_values_for_keys_with_dict as *const (), c"v@:@".as_ptr()),
+                ("valueForUndefinedKey:", kvc_value_for_undefined_key as *const (), c"@@:@".as_ptr()),
+                ("setValue:forUndefinedKey:", kvc_set_value_for_undefined_key as *const (), c"v@:@@".as_ptr()),
+            ] {
+                let _ = pear_libobjc::reflection::class_replace_method(
+                    ns_obj,
+                    sel(name),
+                    i(imp_fn),
+                    sig,
+                );
+            }
+        }
         runtime::register_builtin(
             NSSTRING_CLASS.ptr(),
             NSSTRING_META.ptr(),
@@ -3332,6 +3799,9 @@ pub fn init_foundation() {
                 ("countByEnumeratingWithState:objects:count:", i(fast_enum_arr as *const ())),
                 ("objectEnumerator", i(col_object_enumerator as *const ())),
                 ("reverseObjectEnumerator", i(arr_reverse_object_enumerator as *const ())),
+                ("enumerateObjectsUsingBlock:", i(arr_enumerate as *const ())),
+                ("enumerateObjectsWithOptions:usingBlock:", i(arr_enumerate_opts as *const ())),
+                ("indexOfObjectPassingTest:", i(arr_index_of_passing as *const ())),
                 ("copy", i(arr_copy as *const ())),
                 ("mutableCopy", i(arr_mcopy as *const ())),
                 ("copyWithZone:", i(arr_copy_zone as *const ())),
@@ -3386,6 +3856,9 @@ pub fn init_foundation() {
                 ("countByEnumeratingWithState:objects:count:", i(fast_enum_arr as *const ())),
                 ("objectEnumerator", i(col_object_enumerator as *const ())),
                 ("reverseObjectEnumerator", i(arr_reverse_object_enumerator as *const ())),
+                ("enumerateObjectsUsingBlock:", i(arr_enumerate as *const ())),
+                ("enumerateObjectsWithOptions:usingBlock:", i(arr_enumerate_opts as *const ())),
+                ("indexOfObjectPassingTest:", i(arr_index_of_passing as *const ())),
                 ("removeObject:", i(arr_remove_obj as *const ())),
                 ("removeLastObject", i(arr_remove_last as *const ())),
                 ("removeObjectAtIndex:", i(arr_remove_at as *const ())),
@@ -3414,6 +3887,7 @@ pub fn init_foundation() {
                 ("count", i(dict_count as *const ())),
                 ("objectForKey:", i(dict_get as *const ())),
                 ("valueForKey:", i(dict_get as *const ())),
+                ("valueForKeyPath:", i(kvc_value_for_key_path as *const ())),
                 ("objectForKeyedSubscript:", i(dict_get as *const ())),
                 ("allKeys", i(dict_all_keys as *const ())),
                 ("allValues", i(dict_all_values as *const ())),
@@ -3427,6 +3901,8 @@ pub fn init_foundation() {
                 ("countByEnumeratingWithState:objects:count:", i(fast_enum_dict as *const ())),
                 ("keyEnumerator", i(dict_key_enumerator as *const ())),
                 ("objectEnumerator", i(dict_object_enumerator as *const ())),
+                ("enumerateKeysAndObjectsUsingBlock:", i(dict_enumerate as *const ())),
+                ("enumerateKeysAndObjectsWithOptions:usingBlock:", i(dict_enumerate_opts as *const ())),
                 ("copy", i(dict_copy as *const ())),
                 ("mutableCopy", i(dict_mcopy as *const ())),
                 ("copyWithZone:", i(dict_copy_zone as *const ())),
@@ -3452,6 +3928,7 @@ pub fn init_foundation() {
                 ("count", i(dict_count as *const ())),
                 ("objectForKey:", i(dict_get as *const ())),
                 ("valueForKey:", i(dict_get as *const ())),
+                ("valueForKeyPath:", i(kvc_value_for_key_path as *const ())),
                 ("objectForKeyedSubscript:", i(dict_get as *const ())),
                 ("allKeys", i(dict_all_keys as *const ())),
                 ("allValues", i(dict_all_values as *const ())),
@@ -3466,6 +3943,8 @@ pub fn init_foundation() {
                 ("countByEnumeratingWithState:objects:count:", i(fast_enum_dict as *const ())),
                 ("keyEnumerator", i(dict_key_enumerator as *const ())),
                 ("objectEnumerator", i(dict_object_enumerator as *const ())),
+                ("enumerateKeysAndObjectsUsingBlock:", i(dict_enumerate as *const ())),
+                ("enumerateKeysAndObjectsWithOptions:usingBlock:", i(dict_enumerate_opts as *const ())),
                 ("setObject:forKey:", i(dict_set as *const ())),
                 ("setValue:forKey:", i(dict_set as *const ())),
                 ("setObject:forKeyedSubscript:", i(dict_set as *const ())),
@@ -7300,5 +7779,227 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn phase5_21_kvc_and_collection_block_enumeration() {
+        use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+        init_foundation();
+
+        static NAME_PTR: AtomicUsize = AtomicUsize::new(0);
+        static CHAN_ID: AtomicI64 = AtomicI64::new(0);
+        static ENABLED: AtomicBool = AtomicBool::new(false);
+        static SCORE_BITS: AtomicU64 = AtomicU64::new(0);
+        static UNDEF_HITS: AtomicUsize = AtomicUsize::new(0);
+
+        extern "C" fn set_name(_this: Id, _: Sel, v: Id) {
+            NAME_PTR.store(if v.is_null() { 0 } else { retain(v) as usize }, Ordering::Release);
+        }
+        extern "C" fn get_name(_this: Id, _: Sel) -> Id {
+            NAME_PTR.load(Ordering::Acquire) as Id
+        }
+        extern "C" fn set_chan(_this: Id, _: Sel, v: i64) {
+            CHAN_ID.store(v, Ordering::Release);
+        }
+        extern "C" fn get_chan(_this: Id, _: Sel) -> i64 {
+            CHAN_ID.load(Ordering::Acquire)
+        }
+        extern "C" fn set_enabled(_this: Id, _: Sel, v: bool) {
+            ENABLED.store(v, Ordering::Release);
+        }
+        extern "C" fn is_enabled(_this: Id, _: Sel) -> bool {
+            ENABLED.load(Ordering::Acquire)
+        }
+        extern "C" fn set_score(_this: Id, _: Sel, v: f64) {
+            SCORE_BITS.store(v.to_bits(), Ordering::Release);
+        }
+        extern "C" fn get_score(_this: Id, _: Sel) -> f64 {
+            f64::from_bits(SCORE_BITS.load(Ordering::Acquire))
+        }
+        extern "C" fn set_undef(_this: Id, _: Sel, _v: Id, _k: Id) {
+            UNDEF_HITS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        unsafe {
+            foundation_class!(KVC_CLS, KVC_META);
+            runtime::register_builtin(KVC_CLS.ptr(), KVC_META.ptr(), "PearKvcModel521", 16, &[], &[]);
+            for &(name, imp_fn, sig) in &[
+                ("setName:", set_name as *const (), c"v@:@".as_ptr()),
+                ("name", get_name as *const (), c"@@:".as_ptr()),
+                ("setChannelID:", set_chan as *const (), c"v@:q".as_ptr()),
+                ("channelID", get_chan as *const (), c"q@:".as_ptr()),
+                ("setEnabled:", set_enabled as *const (), c"v@:B".as_ptr()),
+                ("isEnabled", is_enabled as *const (), c"B@:".as_ptr()),
+                ("setScore:", set_score as *const (), c"v@:d".as_ptr()),
+                ("score", get_score as *const (), c"d@:".as_ptr()),
+                ("setValue:forUndefinedKey:", set_undef as *const (), c"v@:@@".as_ptr()),
+            ] {
+                let _ = pear_libobjc::reflection::class_replace_method(
+                    KVC_CLS.ptr(),
+                    sel(name),
+                    imp_fn as Imp,
+                    sig,
+                );
+            }
+
+            let model = pear_libobjc::object::alloc(KVC_CLS.ptr());
+            let jdata = nsdata_from_bytes(
+                br#"{"name":"global","channelID":1,"enabled":true,"score":3.5,"extra":"ignored"}"#,
+            );
+            let mut jerr: Id = std::ptr::null_mut();
+            let dict: Id = send3(
+                NSJSONSERIALIZATION_CLASS.ptr() as Id,
+                "JSONObjectWithData:options:error:",
+                jdata,
+                0usize,
+                &mut jerr as *mut Id,
+            );
+            assert!(!dict.is_null());
+
+            let _: () = send1(model, "setValuesForKeysWithDictionary:", dict);
+            assert_eq!(rust_str_from_nsstring(send0(model, "name")).as_deref(), Some("global"));
+            assert_eq!(CHAN_ID.load(Ordering::Acquire), 1);
+            assert!(ENABLED.load(Ordering::Acquire));
+            assert!((f64::from_bits(SCORE_BITS.load(Ordering::Acquire)) - 3.5).abs() < 1e-9);
+            assert_eq!(UNDEF_HITS.load(Ordering::Relaxed), 1);
+
+            let v_chan: Id = send1(model, "valueForKey:", nsstring_from_rust("channelID"));
+            assert_eq!(send0::<i64>(v_chan, "longLongValue"), 1);
+            let v_en: Id = send1(model, "valueForKey:", nsstring_from_rust("enabled"));
+            assert!(send0::<bool>(v_en, "boolValue"));
+
+            // Nested NSDictionary valueForKeyPath:
+            let c_dict = nsdict_from_pairs(vec![("c".into(), nsstring_from_rust("leaf521"))]);
+            let b_dict = nsdict_from_pairs(vec![("b".into(), c_dict)]);
+            let a_dict = nsdict_from_pairs(vec![("a".into(), b_dict)]);
+            let leaf: Id = send1(a_dict, "valueForKeyPath:", nsstring_from_rust("a.b.c"));
+            assert_eq!(rust_str_from_nsstring(leaf).as_deref(), Some("leaf521"));
+
+            // NSArray enumerateObjectsUsingBlock: / options / indexOfObjectPassingTest:
+            #[repr(C)]
+            struct ArrBlk {
+                isa: *const pear_libobjc::abi::ClassT,
+                flags: AtomicI32,
+                reserved: i32,
+                invoke: *const c_void,
+                descriptor: *const pear_libobjc::blocks::BlockDescriptor1,
+                sum: *const AtomicUsize,
+                stop_at: usize,
+            }
+            static AB_DESC: pear_libobjc::blocks::BlockDescriptor1 =
+                pear_libobjc::blocks::BlockDescriptor1 {
+                    reserved: 0,
+                    size: std::mem::size_of::<ArrBlk>(),
+                };
+            extern "C" fn ab_inv(b: *mut c_void, obj: Id, idx: usize, stop: *mut bool) {
+                unsafe {
+                    let blk = &*(b as *const ArrBlk);
+                    let s = rust_str_from_nsstring(obj).unwrap_or_default();
+                    if let Ok(v) = s.parse::<usize>() {
+                        (*blk.sum).fetch_add(v, Ordering::Relaxed);
+                    }
+                    if idx == blk.stop_at {
+                        *stop = true;
+                    }
+                }
+            }
+            extern "C" fn ab_pass(_b: *mut c_void, obj: Id, _idx: usize, _stop: *mut bool) -> bool {
+                rust_str_from_nsstring(obj).as_deref() == Some("20")
+            }
+
+            let arr = nsarray_from_ids(vec![
+                nsstring_from_rust("10"),
+                nsstring_from_rust("20"),
+                nsstring_from_rust("30"),
+            ]);
+            let sum1 = AtomicUsize::new(0);
+            let mut blk1 = ArrBlk {
+                isa: pear_libobjc::blocks::NSGLOBALBLOCK_CLASS.ptr(),
+                flags: AtomicI32::new(1 << 28),
+                reserved: 0,
+                invoke: ab_inv as *const c_void,
+                descriptor: &AB_DESC,
+                sum: &sum1 as *const AtomicUsize,
+                stop_at: 99,
+            };
+            let _: () = send1(arr, "enumerateObjectsUsingBlock:", &mut blk1 as *mut ArrBlk as *const c_void);
+            assert_eq!(sum1.load(Ordering::Relaxed), 60);
+
+            let sum2 = AtomicUsize::new(0);
+            let mut blk2 = ArrBlk {
+                isa: pear_libobjc::blocks::NSGLOBALBLOCK_CLASS.ptr(),
+                flags: AtomicI32::new(1 << 28),
+                reserved: 0,
+                invoke: ab_inv as *const c_void,
+                descriptor: &AB_DESC,
+                sum: &sum2 as *const AtomicUsize,
+                stop_at: 1, // stop at index 1 in reverse (indices 2, 1 => 30 + 20 = 50)
+            };
+            let _: () = send2(
+                arr,
+                "enumerateObjectsWithOptions:usingBlock:",
+                2usize,
+                &mut blk2 as *mut ArrBlk as *const c_void,
+            );
+            assert_eq!(sum2.load(Ordering::Relaxed), 50);
+
+            let mut blk_pass = ArrBlk {
+                isa: pear_libobjc::blocks::NSGLOBALBLOCK_CLASS.ptr(),
+                flags: AtomicI32::new(1 << 28),
+                reserved: 0,
+                invoke: ab_pass as *const c_void,
+                descriptor: &AB_DESC,
+                sum: &sum1 as *const AtomicUsize,
+                stop_at: 99,
+            };
+            let found_idx: usize = send1(
+                arr,
+                "indexOfObjectPassingTest:",
+                &mut blk_pass as *mut ArrBlk as *const c_void,
+            );
+            assert_eq!(found_idx, 1);
+
+            // NSDictionary enumerateKeysAndObjectsUsingBlock:
+            #[repr(C)]
+            struct DictBlk {
+                isa: *const pear_libobjc::abi::ClassT,
+                flags: AtomicI32,
+                reserved: i32,
+                invoke: *const c_void,
+                descriptor: *const pear_libobjc::blocks::BlockDescriptor1,
+                count: *const AtomicUsize,
+            }
+            static DB_DESC: pear_libobjc::blocks::BlockDescriptor1 =
+                pear_libobjc::blocks::BlockDescriptor1 {
+                    reserved: 0,
+                    size: std::mem::size_of::<DictBlk>(),
+                };
+            extern "C" fn db_inv(b: *mut c_void, _k: Id, _v: Id, stop: *mut bool) {
+                unsafe {
+                    let blk = &*(b as *const DictBlk);
+                    (*blk.count).fetch_add(1, Ordering::Relaxed);
+                    *stop = true;
+                }
+            }
+            let d_cnt = AtomicUsize::new(0);
+            let mut dblk = DictBlk {
+                isa: pear_libobjc::blocks::NSGLOBALBLOCK_CLASS.ptr(),
+                flags: AtomicI32::new(1 << 28),
+                reserved: 0,
+                invoke: db_inv as *const c_void,
+                descriptor: &DB_DESC,
+                count: &d_cnt as *const AtomicUsize,
+            };
+            let d2 = nsdict_from_pairs(vec![
+                ("k1".into(), nsstring_from_rust("v1")),
+                ("k2".into(), nsstring_from_rust("v2")),
+            ]);
+            let _: () = send1(
+                d2,
+                "enumerateKeysAndObjectsUsingBlock:",
+                &mut dblk as *mut DictBlk as *const c_void,
+            );
+            assert_eq!(d_cnt.load(Ordering::Relaxed), 1);
+        }
     }
 }

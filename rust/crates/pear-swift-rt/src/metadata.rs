@@ -330,6 +330,108 @@ pub static VWT_BI32: ValueWitnessTable = make_pod_vwt(4, 3, 0);
 pub static VWT_BI64: ValueWitnessTable = make_pod_vwt(8, 7, 0);
 pub static VWT_BI128: ValueWitnessTable = make_pod_vwt(16, 15, 0);
 pub static VWT_YT_VOID: ValueWitnessTable = make_pod_vwt(0, 0, 0);
+pub static VWT_ANY_32: ValueWitnessTable = make_pod_vwt(32, 7, 0);
+pub static VWT_ANYHASHABLE_40: ValueWitnessTable = make_pod_vwt(40, 7, 0);
+
+#[inline]
+fn is_mortal_string_bridge_word(w1: usize) -> bool {
+    // Skip Swift small strings (bit 61), immortal string literals (bit 63), and low/null tags.
+    (w1 & 0xA000_0000_0000_0000) == 0 && (w1 & 0x0000_FFFF_FFFF_FFFF) >= 0x10000
+}
+
+extern "C" fn string_init_buf_copy(dst: *mut c_void, src: *mut c_void, ty: *const c_void) -> *mut c_void {
+    string_init_copy(dst, src, ty)
+}
+extern "C" fn string_destroy(obj: *mut c_void, _ty: *const c_void) {
+    if !obj.is_null() {
+        let w1 = unsafe { *((obj as *const usize).add(1)) };
+        if is_mortal_string_bridge_word(w1) {
+            swift_bridge_object_release(w1 as Id);
+        }
+    }
+}
+extern "C" fn string_init_copy(dst: *mut c_void, src: *mut c_void, _ty: *const c_void) -> *mut c_void {
+    if !dst.is_null() && !src.is_null() {
+        unsafe {
+            let w0 = *(src as *const usize);
+            let w1 = *((src as *const usize).add(1));
+            if is_mortal_string_bridge_word(w1) {
+                swift_bridge_object_retain(w1 as Id);
+            }
+            *(dst as *mut usize) = w0;
+            *((dst as *mut usize).add(1)) = w1;
+        }
+    }
+    dst
+}
+extern "C" fn string_assign_copy(dst: *mut c_void, src: *mut c_void, _ty: *const c_void) -> *mut c_void {
+    if !dst.is_null() && !src.is_null() {
+        unsafe {
+            let old_w1 = *((dst as *const usize).add(1));
+            let w0 = *(src as *const usize);
+            let w1 = *((src as *const usize).add(1));
+            if is_mortal_string_bridge_word(w1) {
+                swift_bridge_object_retain(w1 as Id);
+            }
+            *(dst as *mut usize) = w0;
+            *((dst as *mut usize).add(1)) = w1;
+            if is_mortal_string_bridge_word(old_w1) {
+                swift_bridge_object_release(old_w1 as Id);
+            }
+        }
+    }
+    dst
+}
+extern "C" fn string_init_take(dst: *mut c_void, src: *mut c_void, _ty: *const c_void) -> *mut c_void {
+    if !dst.is_null() && !src.is_null() {
+        unsafe {
+            let w0 = *(src as *const usize);
+            let w1 = *((src as *const usize).add(1));
+            *(dst as *mut usize) = w0;
+            *((dst as *mut usize).add(1)) = w1;
+        }
+    }
+    dst
+}
+extern "C" fn string_assign_take(dst: *mut c_void, src: *mut c_void, _ty: *const c_void) -> *mut c_void {
+    if !dst.is_null() && !src.is_null() && dst != src {
+        unsafe {
+            let old_w1 = *((dst as *const usize).add(1));
+            let w0 = *(src as *const usize);
+            let w1 = *((src as *const usize).add(1));
+            *(dst as *mut usize) = w0;
+            *((dst as *mut usize).add(1)) = w1;
+            if is_mortal_string_bridge_word(old_w1) {
+                swift_bridge_object_release(old_w1 as Id);
+            }
+        }
+    }
+    dst
+}
+
+pub static VWT_STRING_16: ValueWitnessTable = ValueWitnessTable {
+    initialize_buffer_with_copy_of_buffer: string_init_buf_copy,
+    destroy: string_destroy,
+    initialize_with_copy: string_init_copy,
+    assign_with_copy: string_assign_copy,
+    initialize_with_take: string_init_take,
+    assign_with_take: string_assign_take,
+    get_enum_tag_single_payload: pod_get_enum_tag_sp,
+    store_enum_tag_single_payload: pod_store_enum_tag_sp,
+    size: 16,
+    stride: 16,
+    flags: 7,
+    extra_inhabitant_count: 0,
+};
+
+static ANY_FULL_META: FullMetadata = FullMetadata {
+    vwt: &raw const VWT_ANY_32,
+    kind: KIND_EXISTENTIAL,
+    desc_or_arg0: 0,
+    arg1: 0,
+    arg2: 0,
+    arg3: 0,
+};
 
 static ANYOBJECT_META: FullMetadata = FullMetadata {
     vwt: &raw const VWT_BO_UNKNOWN,
@@ -340,8 +442,50 @@ static ANYOBJECT_META: FullMetadata = FullMetadata {
     arg3: 0,
 };
 
+static VOID_FULL_META: FullMetadata = FullMetadata {
+    vwt: &raw const VWT_YT_VOID,
+    kind: KIND_TUPLE,
+    desc_or_arg0: 0,
+    arg1: 0,
+    arg2: 0,
+    arg3: 0,
+};
+
+static ANYHASHABLE_FULL_META: FullMetadata = FullMetadata {
+    vwt: &raw const VWT_ANYHASHABLE_40,
+    kind: KIND_STRUCT,
+    desc_or_arg0: 0,
+    arg1: 0,
+    arg2: 0,
+    arg3: 0,
+};
+
+pub fn any_full_metadata() -> *const c_void {
+    &raw const ANY_FULL_META as *const c_void
+}
+
+pub fn any_metadata() -> *const c_void {
+    unsafe { (&raw const ANY_FULL_META as *const usize).add(1) as *const c_void }
+}
+
+pub fn anyobject_full_metadata() -> *const c_void {
+    &raw const ANYOBJECT_META as *const c_void
+}
+
 pub fn anyobject_metadata() -> *const c_void {
     unsafe { (&raw const ANYOBJECT_META as *const usize).add(1) as *const c_void }
+}
+
+pub fn void_full_metadata() -> *const c_void {
+    &raw const VOID_FULL_META as *const c_void
+}
+
+pub fn void_metadata() -> *const c_void {
+    unsafe { (&raw const VOID_FULL_META as *const usize).add(1) as *const c_void }
+}
+
+pub fn anyhashable_metadata() -> *const c_void {
+    unsafe { (&raw const ANYHASHABLE_FULL_META as *const usize).add(1) as *const c_void }
 }
 
 pub fn make_static_metadata(kind: usize, vwt: &'static ValueWitnessTable, arg0: usize) -> *const c_void {
@@ -904,9 +1048,62 @@ pub extern "C" fn swift_dynamic_cast(
     if dest.is_null() || src.is_null() {
         return false;
     }
-    let matched = if src_ty == target_ty || target_ty.is_null() || target_ty == anyobject_metadata() {
-        let sz = type_size(target_ty.max(src_ty));
-        if (flags & TAKE_ON_SUCCESS) != 0 {
+    let any_ty = any_metadata();
+    let ah_ty = anyhashable_metadata();
+    if (src_ty == any_ty || src_ty == ah_ty) && target_ty != any_ty && target_ty != ah_ty {
+        let inner_ty = unsafe { *((src as *const usize).add(3)) as *const c_void };
+        if !inner_ty.is_null() && inner_ty != src_ty {
+            return swift_dynamic_cast(dest, src, inner_ty, target_ty, flags);
+        }
+    }
+    let matched = if target_ty == any_ty {
+        if src_ty == any_ty {
+            unsafe { std::ptr::copy(src as *const u8, dest as *mut u8, 32) };
+        } else if src_ty == ah_ty {
+            unsafe { std::ptr::copy(src as *const u8, dest as *mut u8, 32) };
+        } else {
+            let copied = type_size(src_ty).min(24);
+            if (flags & TAKE_ON_SUCCESS) != 0 || src_ty.is_null() {
+                unsafe { std::ptr::copy(src as *const u8, dest as *mut u8, copied) };
+            } else {
+                let vwt = unsafe { &*metadata_vwt(src_ty) };
+                (vwt.initialize_with_copy)(dest, src, src_ty);
+            }
+            if copied < 24 {
+                unsafe { std::ptr::write_bytes((dest as *mut u8).add(copied), 0, 24 - copied) };
+            }
+            unsafe { *((dest as *mut usize).add(3)) = src_ty as usize };
+        }
+        true
+    } else if target_ty == ah_ty {
+        if src_ty == ah_ty {
+            unsafe { std::ptr::copy(src as *const u8, dest as *mut u8, 40) };
+        } else if src_ty == any_ty {
+            unsafe {
+                std::ptr::copy(src as *const u8, dest as *mut u8, 32);
+                *((dest as *mut usize).add(4)) = 0;
+            }
+        } else {
+            let copied = type_size(src_ty).min(24);
+            if (flags & TAKE_ON_SUCCESS) != 0 || src_ty.is_null() {
+                unsafe { std::ptr::copy(src as *const u8, dest as *mut u8, copied) };
+            } else {
+                let vwt = unsafe { &*metadata_vwt(src_ty) };
+                (vwt.initialize_with_copy)(dest, src, src_ty);
+            }
+            unsafe {
+                if copied < 24 {
+                    std::ptr::write_bytes((dest as *mut u8).add(copied), 0, 24 - copied);
+                }
+                *((dest as *mut usize).add(3)) = src_ty as usize;
+                *((dest as *mut usize).add(4)) = 0;
+            }
+        }
+        true
+    } else if src_ty == target_ty || target_ty.is_null() || target_ty == anyobject_metadata() {
+        let ty = if !src_ty.is_null() { src_ty } else { target_ty };
+        let sz = type_size(ty);
+        if (flags & TAKE_ON_SUCCESS) != 0 || src_ty.is_null() {
             unsafe { std::ptr::copy(src as *const u8, dest as *mut u8, sz) };
         } else {
             let vwt = unsafe { &*metadata_vwt(src_ty) };

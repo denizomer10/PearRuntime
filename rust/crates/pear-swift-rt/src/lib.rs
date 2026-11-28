@@ -406,4 +406,276 @@ mod tests {
             pear_libobjc::object::release(objc_alloc);
         }
     }
+
+    #[test]
+    fn phase5_21_swift_dict_set_storage_and_hasher() {
+        runtime::register_swift_object_class();
+        unsafe {
+            // 1. Verify EmptySingletonStorage tail size >= 0x58 bytes (fits header + first bitmap word)
+            assert!(
+                std::mem::size_of::<runtime::EmptySingletonStorage>() >= 0x58,
+                "EmptySingletonStorage too small for empty dict/set bitmap reads"
+            );
+
+            // 2. Allocate DictionaryStorage(capacity: 10) -> scale >= 4 (16 buckets), capacity >= 10
+            let meta = runtime::swift_object_class() as usize;
+            let dict_obj = overlays::swift_dict_storage_allocate_impl(10, meta);
+            assert!(!dict_obj.is_null());
+            let hdr = &*(dict_obj as *const overlays::SwiftDictStorageHeader);
+            assert!(hdr.scale >= 4, "expected scale >= 4, got {}", hdr.scale);
+            assert!(hdr.capacity >= 10, "expected capacity >= 10, got {}", hdr.capacity);
+            assert!(!hdr.raw_keys.is_null() && (hdr.raw_keys as usize) % 16 == 0);
+            assert!(!hdr.raw_values.is_null() && (hdr.raw_values as usize) % 16 == 0);
+            assert_ne!(hdr.raw_keys, hdr.raw_values);
+
+            // Seed a bitmap bit and key word, then verify copy() clones them into distinct storage
+            let bitmap_ptr = (dict_obj as *mut u8).add(std::mem::size_of::<overlays::SwiftDictStorageHeader>()) as *mut u64;
+            assert_eq!(*bitmap_ptr, 0);
+            *bitmap_ptr = 1;
+            *(hdr.raw_keys as *mut u64) = 0xDEAD_BEEF_CAFE_BABEu64;
+            (*(dict_obj as *mut overlays::SwiftDictStorageHeader)).count = 1;
+
+            let dict_copy = overlays::swift_dict_storage_copy_impl(dict_obj, meta);
+            assert!(!dict_copy.is_null());
+            assert_ne!(dict_copy, dict_obj);
+            let copy_hdr = &*(dict_copy as *const overlays::SwiftDictStorageHeader);
+            assert_eq!(copy_hdr.count, 1);
+            assert_ne!(copy_hdr.raw_keys, hdr.raw_keys);
+            assert_eq!(*(copy_hdr.raw_keys as *const u64), 0xDEAD_BEEF_CAFE_BABEu64);
+            let copy_bitmap = (dict_copy as *const u8).add(std::mem::size_of::<overlays::SwiftDictStorageHeader>()) as *const u64;
+            assert_eq!(*copy_bitmap, 1);
+
+            runtime::swift_release(dict_copy);
+            runtime::swift_release(dict_obj);
+
+            // 3. Allocate SetStorage(capacity: 6) -> scale >= 3 (8 buckets), aligned raw_elements
+            let set_obj = overlays::swift_set_storage_allocate_impl(6, meta);
+            assert!(!set_obj.is_null());
+            let set_hdr = &*(set_obj as *const overlays::SwiftSetStorageHeader);
+            assert!(set_hdr.scale >= 3);
+            assert!(set_hdr.capacity >= 6);
+            assert!(!set_hdr.raw_elements.is_null() && (set_hdr.raw_elements as usize) % 16 == 0);
+            runtime::swift_release(set_obj);
+
+            // 4. Swift 5 small string encoding ("channel_id" = 10 bytes): w0 = first 8 bytes, w1 = 2 bytes | (0xEA << 56)
+            let mk_small = |s: &[u8]| -> (u64, u64) {
+                assert!(s.len() <= 15);
+                let mut buf = [0u8; 16];
+                buf[..s.len()].copy_from_slice(s);
+                let mut w0_bytes = [0u8; 8];
+                let mut w1_bytes = [0u8; 8];
+                w0_bytes.copy_from_slice(&buf[..8]);
+                w1_bytes.copy_from_slice(&buf[8..]);
+                let w0 = u64::from_le_bytes(w0_bytes);
+                let w1 = (u64::from_le_bytes(w1_bytes) & 0x00FF_FFFF_FFFF_FFFF)
+                    | 0x2000_0000_0000_0000
+                    | (((s.len() as u64) & 0x0F) << 56);
+                (w0, w1)
+            };
+            let (cw0, cw1) = mk_small(b"channel_id");
+            let (ow0, ow1) = mk_small(b"other");
+            assert!(overlays::swift_string_compare_with_smol_check(cw0, cw1, cw0, cw1, 0));
+            assert!(!overlays::swift_string_compare_with_smol_check(cw0, cw1, ow0, ow1, 0));
+            assert!(overlays::swift_string_compare_with_smol_check(cw0, cw1, ow0, ow1, 1)); // 'c' < 'o'
+
+            // 5. Hasher seed determinism & seed sensitivity
+            let mut h1 = overlays::swift_hasher_init_seed(42);
+            overlays::swift_string_hash_into(&raw mut h1, cw0, cw1);
+            let fin1 = overlays::swift_hasher_finalize_impl(&raw mut h1);
+
+            let mut h2 = overlays::swift_hasher_init_seed(42);
+            overlays::swift_string_hash_into(&raw mut h2, cw0, cw1);
+            let fin2 = overlays::swift_hasher_finalize_impl(&raw mut h2);
+
+            let mut h3 = overlays::swift_hasher_init_seed(99);
+            overlays::swift_string_hash_into(&raw mut h3, cw0, cw1);
+            let fin3 = overlays::swift_hasher_finalize_impl(&raw mut h3);
+
+            assert_eq!(fin1, fin2);
+            assert_ne!(fin1, fin3);
+        }
+    }
+
+    #[test]
+    fn phase5_21_any_anyhashable_metadata_cast_and_bridge() {
+        runtime::register_swift_object_class();
+        pear_foundation::init_foundation();
+        unsafe {
+            // 1. Verify _$sypN, _$syXlN, _$sytN are FullMetadata pointers whose offset 0 is a VWT ptr
+            let any_full = symbol(Some("/usr/lib/swift/libswiftCore.dylib"), "_$sypN").unwrap();
+            let anyobj_full = symbol(Some("/usr/lib/swift/libswiftCore.dylib"), "_$syXlN").unwrap();
+            let void_full = symbol(Some("/usr/lib/swift/libswiftCore.dylib"), "_$sytN").unwrap();
+
+            let check_full = |addr: usize, expected_size: usize, expected_kind: usize| {
+                let vwt = *(addr as *const *const metadata::ValueWitnessTable);
+                assert!(!vwt.is_null());
+                assert_eq!((*vwt).size, expected_size);
+                assert_eq!(*((addr as *const usize).add(1)), expected_kind);
+            };
+            check_full(any_full, 32, metadata::KIND_EXISTENTIAL);
+            check_full(anyobj_full, 8, metadata::KIND_EXISTENTIAL);
+            check_full(void_full, 0, metadata::KIND_TUPLE);
+
+            // 2. Verify _$sSSN has 16-byte VWT and _$ss11AnyHashableVN has 40-byte VWT
+            let str_meta = symbol(Some("/usr/lib/swift/libswiftCore.dylib"), "_$sSSN").unwrap() as *const c_void;
+            let ah_meta = symbol(Some("/usr/lib/swift/libswiftCore.dylib"), "_$ss11AnyHashableVN").unwrap() as *const c_void;
+            let any_meta = metadata::any_metadata();
+            assert_eq!((*metadata::metadata_vwt(str_meta)).size, 16);
+            assert_eq!((*metadata::metadata_vwt(str_meta)).stride, 16);
+            assert_eq!((*metadata::metadata_vwt(ah_meta)).size, 40);
+            assert_eq!((*metadata::metadata_vwt(ah_meta)).stride, 40);
+
+            // 3. String -> Any & String -> AnyHashable boxing + unboxing via swift_dynamic_cast
+            let key_ns = pear_foundation::nsstring_from_rust("channel_id");
+            let val_ns = pear_foundation::nsstring_from_rust("https://dispatchosglobal.yuanshen.com/query_region_list");
+            let key_pair = overlays::swift_string_uncond_bridge_from_objc(key_ns);
+            let val_pair = overlays::swift_string_uncond_bridge_from_objc(val_ns);
+
+            // Verify String bridging round-trip for both small (<=15) and large (>15) strings
+            let key_back = overlays::swift_string_bridge_to_objc(key_pair.w0, key_pair.w1);
+            let val_back = overlays::swift_string_bridge_to_objc(val_pair.w0, val_pair.w1);
+            assert_eq!(pear_foundation::rust_str_from_nsstring(key_back).as_deref(), Some("channel_id"));
+            assert_eq!(
+                pear_foundation::rust_str_from_nsstring(val_back).as_deref(),
+                Some("https://dispatchosglobal.yuanshen.com/query_region_list")
+            );
+
+            let mut src_key = key_pair;
+            let mut boxed_any = [0usize; 4];
+            let mut boxed_ah = overlays::SwiftAnyHashable::default();
+            assert!(metadata::swift_dynamic_cast(
+                boxed_any.as_mut_ptr() as *mut c_void,
+                (&raw mut src_key) as *mut c_void,
+                str_meta,
+                any_meta,
+                0,
+            ));
+            assert_eq!(boxed_any[3], str_meta as usize);
+            assert!(metadata::swift_dynamic_cast(
+                (&raw mut boxed_ah) as *mut c_void,
+                (&raw mut src_key) as *mut c_void,
+                str_meta,
+                ah_meta,
+                0,
+            ));
+            assert_eq!(boxed_ah.words[3], str_meta as usize);
+
+            let mut unboxed = overlays::SwiftStringPair::default();
+            assert!(metadata::swift_dynamic_cast(
+                (&raw mut unboxed) as *mut c_void,
+                boxed_any.as_mut_ptr() as *mut c_void,
+                any_meta,
+                str_meta,
+                0,
+            ));
+            let unboxed_back = overlays::swift_string_bridge_to_objc(unboxed.w0, unboxed.w1);
+            assert_eq!(pear_foundation::rust_str_from_nsstring(unboxed_back).as_deref(), Some("channel_id"));
+
+            // 4. AnyHashable hashing & equality
+            let mut src_val = val_pair;
+            let ah_key_init = overlays::swift_anyhashable_init(
+                (&raw mut src_key) as *mut c_void,
+                str_meta,
+                std::ptr::null(),
+            );
+            let ah_other = overlays::swift_anyhashable_init(
+                (&raw mut src_val) as *mut c_void,
+                str_meta,
+                std::ptr::null(),
+            );
+            assert!(overlays::swift_anyhashable_eq(&raw const boxed_ah, &raw const ah_key_init));
+            assert!(!overlays::swift_anyhashable_eq(&raw const boxed_ah, &raw const ah_other));
+            assert_eq!(
+                overlays::swift_anyhashable_raw_hash_impl(77, &raw const boxed_ah),
+                overlays::swift_anyhashable_raw_hash_impl(77, &raw const ah_key_init)
+            );
+
+            // 5. Dictionary<AnyHashable, Any> -> NSDictionary bridging
+            let meta = runtime::swift_object_class() as usize;
+            let dict_storage = overlays::swift_dict_storage_allocate_impl(4, meta);
+            assert!(!dict_storage.is_null());
+            let hdr = &mut *(dict_storage as *mut overlays::SwiftDictStorageHeader);
+            let bitmap = (dict_storage as *mut u8).add(std::mem::size_of::<overlays::SwiftDictStorageHeader>()) as *mut u64;
+            let mut val_any = [0usize; 4];
+            assert!(metadata::swift_dynamic_cast(
+                val_any.as_mut_ptr() as *mut c_void,
+                (&raw mut src_val) as *mut c_void,
+                str_meta,
+                any_meta,
+                0,
+            ));
+            *bitmap = 1 << 2;
+            hdr.count = 1;
+            let k_slot = (hdr.raw_keys as *mut u8).add(2 * 40) as *mut overlays::SwiftAnyHashable;
+            let v_slot = (hdr.raw_values as *mut u8).add(2 * 32) as *mut [usize; 4];
+            *k_slot = ah_key_init;
+            *v_slot = val_any;
+
+            let nsdict = overlays::swift_dict_bridge_to_objc(dict_storage, ah_meta, any_meta, std::ptr::null());
+            assert!(!nsdict.is_null());
+            let looked_up = pear_foundation::nsdict_lookup_str(nsdict, "channel_id");
+            assert!(looked_up.is_some());
+            assert_eq!(
+                pear_foundation::rust_str_from_nsstring(looked_up.unwrap()).as_deref(),
+                Some("https://dispatchosglobal.yuanshen.com/query_region_list")
+            );
+            runtime::swift_release(dict_storage);
+        }
+    }
+
+    #[test]
+    fn phase5_21_url_data_json_decoder_and_error_overlays() {
+        runtime::register_swift_object_class();
+        pear_foundation::init_foundation();
+        unsafe {
+            // 1. Swift URL init + path round-trip + VWT release
+            let ns_path = pear_foundation::nsstring_from_rust("/tmp/pear_config.json");
+            let pair = overlays::swift_string_uncond_bridge_from_objc(ns_path);
+            let mut url_out: Id = std::ptr::null_mut();
+            overlays::swift_url_init_file_path_impl(pair.w0, pair.w1, &raw mut url_out);
+            assert!(!url_out.is_null());
+            let back = overlays::swift_url_path_impl(&raw const url_out);
+            let back_ns = overlays::swift_string_bridge_to_objc(back.w0, back.w1);
+            assert_eq!(
+                pear_foundation::rust_str_from_nsstring(back_ns).as_deref(),
+                Some("/tmp/pear_config.json")
+            );
+            runtime::swift_release(url_out);
+
+            // 2. Swift Data(contentsOf:options:) returns valid empty representation (top 2 bits == 0)
+            let d = overlays::swift_data_init_contents_of(&raw const url_out, 0);
+            assert_eq!(d.w0, 0);
+            assert_eq!(d.w1, 0);
+
+            // 3. JSONDecoder class metadata (+0x30 instance_size, +0x34 instance_align_mask) & alloc
+            let resp = overlays::ma_json_decoder(0);
+            assert!(!resp.value.is_null());
+            let inst_size = *((resp.value as *const u8).add(0x30) as *const u32);
+            let inst_align = *((resp.value as *const u8).add(0x34) as *const u16);
+            assert_eq!(inst_size, 64);
+            assert_eq!(inst_align, 7);
+            let dec = overlays::swift_json_decoder_alloc_init();
+            assert!(!dec.is_null());
+            runtime::swift_release(dec);
+
+            // 4. Swift Error box + getErrorValue + localizedDescription + errorRelease
+            let err = overlays::swift_make_unsupported_error();
+            assert!(!err.is_null());
+            let mut scratch: *mut c_void = std::ptr::null_mut();
+            let mut out = runtime::ErrorValueOut {
+                value: std::ptr::null(),
+                ty: std::ptr::null(),
+                witness: std::ptr::null(),
+            };
+            runtime::swift_get_error_value(err, &raw mut scratch, &raw mut out);
+            assert!(!out.ty.is_null());
+            let desc = overlays::swift_error_localized_description();
+            let desc_ns = overlays::swift_string_bridge_to_objc(desc.w0, desc.w1);
+            assert_eq!(
+                pear_foundation::rust_str_from_nsstring(desc_ns).as_deref(),
+                Some("PearSwiftError")
+            );
+            runtime::swift_error_release(err);
+        }
+    }
 }
