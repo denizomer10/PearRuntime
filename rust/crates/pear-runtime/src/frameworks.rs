@@ -946,6 +946,7 @@ pub mod linux_mach_kqueue {
     static PORT_MSGS: LazyLock<Mutex<HashMap<u32, VecDeque<Vec<u8>>>>> = LazyLock::new(Default::default);
     static KQUEUES: LazyLock<Mutex<HashMap<i32, std::sync::Arc<(Mutex<Vec<usize>>, Condvar)>>>> =
         LazyLock::new(Default::default);
+    static PORT_CV: Condvar = Condvar::new();
 
     pub unsafe extern "C" fn mach_port_allocate(_task: u32, _right: u32, name_out: *mut u32) -> i32 {
         let p = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
@@ -989,25 +990,44 @@ pub mod linux_mach_kqueue {
     ) -> i32 {
         const MACH_SEND_MSG: i32 = 1;
         const MACH_RCV_MSG: i32 = 2;
+        const MACH_RCV_TIMEOUT: i32 = 0x100;
         if !msg.is_null() && (option & MACH_SEND_MSG) != 0 && send_size >= 24 {
             let remote_port = *(msg.add(8) as *const u32);
             let buf = std::slice::from_raw_parts(msg, send_size as usize).to_vec();
             PORT_MSGS.lock().unwrap().entry(remote_port).or_default().push_back(buf);
+            PORT_CV.notify_all();
             for kq in KQUEUES.lock().unwrap().values() {
                 kq.0.lock().unwrap().push(remote_port as usize);
                 kq.1.notify_all();
             }
         }
         if !msg.is_null() && (option & MACH_RCV_MSG) != 0 {
-            if let Some(pkt) = PORT_MSGS.lock().unwrap().get_mut(&rcv_name).and_then(|q| q.pop_front()) {
-                let n = pkt.len().min(rcv_size as usize);
-                std::ptr::copy_nonoverlapping(pkt.as_ptr(), msg, n);
-                return 0;
+            // Without MACH_RCV_TIMEOUT a receive blocks until a message
+            // arrives (exception-handler and run-loop threads rely on it).
+            let deadline = if option & MACH_RCV_TIMEOUT != 0 {
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64))
+            } else {
+                None
+            };
+            let mut map = PORT_MSGS.lock().unwrap();
+            loop {
+                if let Some(pkt) = map.get_mut(&rcv_name).and_then(|q| q.pop_front()) {
+                    let n = pkt.len().min(rcv_size as usize);
+                    std::ptr::copy_nonoverlapping(pkt.as_ptr(), msg, n);
+                    return 0;
+                }
+                let wait = match deadline {
+                    Some(d) => {
+                        let now = std::time::Instant::now();
+                        if now >= d {
+                            return 0x10004003; // MACH_RCV_TIMED_OUT
+                        }
+                        d - now
+                    }
+                    None => std::time::Duration::from_secs(1),
+                };
+                map = PORT_CV.wait_timeout(map, wait).unwrap().0;
             }
-            if timeout_ms > 0 {
-                std::thread::sleep(std::time::Duration::from_millis((timeout_ms as u64).min(5)));
-            }
-            return 0x10004003; // MACH_RCV_TIMED_OUT
         }
         0
     }

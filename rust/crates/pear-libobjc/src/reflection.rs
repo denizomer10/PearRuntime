@@ -216,6 +216,16 @@ pub unsafe extern "C" fn class_get_method_implementation(cls: *const ClassT, s: 
     lookup(cls, s).unwrap_or(crate::message::objc_msg_forward as *const () as Imp)
 }
 
+/// Logs NULL IMPs installed at runtime (`PEAR_OBJC_TRACE_NULL_IMP=1`):
+/// a NULL IMP crashes later at dispatch, far from the code that set it.
+pub(crate) fn trace_null_imp(what: &str, s: Sel, imp: Imp) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if imp.is_null() && *ON.get_or_init(|| std::env::var_os("PEAR_OBJC_TRACE_NULL_IMP").is_some()) {
+        let name = if s.is_null() { "?".into() } else { unsafe { std::ffi::CStr::from_ptr(s as *const c_char) }.to_string_lossy() };
+        eprintln!("[PearRuntime][objc] {what} installs NULL IMP for {name}");
+    }
+}
+
 pub unsafe extern "C" fn class_replace_method(
     cls: *const ClassT,
     s: Sel,
@@ -225,6 +235,7 @@ pub unsafe extern "C" fn class_replace_method(
     if cls.is_null() || s.is_null() {
         return std::ptr::null();
     }
+    trace_null_imp("class_replaceMethod", s, imp);
     if let Some(m) = own_method_entry(cls, s) {
         let old = m.imp.swap(imp as usize, Ordering::AcqRel) as Imp;
         flush_cache();
@@ -247,6 +258,7 @@ pub unsafe extern "C" fn method_set_implementation(m: MethodHandle, imp: Imp) ->
     if m.is_null() {
         return std::ptr::null();
     }
+    trace_null_imp("method_setImplementation", (*m).name, imp);
     let old = (*m).imp.swap(imp as usize, Ordering::AcqRel) as Imp;
     flush_cache();
     old

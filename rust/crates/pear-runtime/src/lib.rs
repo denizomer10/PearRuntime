@@ -14,6 +14,11 @@ pub use pear_macho;
 pub use pear_metal_vk;
 pub use pear_swift_rt;
 pub mod unwind;
+mod darwin_abi_tables;
+pub mod commoncrypto;
+pub mod darwin_libc;
+#[cfg(target_os = "linux")]
+pub mod darwin_linux;
 
 pub mod accelerate;
 pub mod frameworks;
@@ -601,9 +606,20 @@ extern "C" fn uiview_layer(self_obj: Id, _cmd: Sel) -> Id {
     let layer_cls = if !cls.is_null() {
         let s_lc = objc_rt::sel("layerClass");
         let d = pear_libobjc::message::lookup_for_send(cls as Id, s_lc);
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = unsafe { std::mem::transmute(d.imp) };
-        let res = unsafe { f(d.receiver, s_lc) } as *const ClassT;
-        if res.is_null() { CAEAGLLAYER_CLASS.ptr() } else { res }
+        if (d.imp as usize) == 0 {
+            let name = unsafe { pear_libobjc::reflection::class_get_name(cls) };
+            let name = if name.is_null() {
+                "?".into()
+            } else {
+                unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy()
+            };
+            eprintln!("[PearRuntime][objc] +[{name} layerClass] resolved to a NULL IMP (cls={cls:p})");
+            CAEAGLLAYER_CLASS.ptr()
+        } else {
+            let f: unsafe extern "C" fn(Id, Sel) -> Id = unsafe { std::mem::transmute(d.imp) };
+            let res = unsafe { f(d.receiver, s_lc) } as *const ClassT;
+            if res.is_null() { CAEAGLLAYER_CLASS.ptr() } else { res }
+        }
     } else {
         CAEAGLLAYER_CLASS.ptr()
     };
@@ -2452,7 +2468,6 @@ extern "C" {
     fn calloc(count: usize, size: usize) -> *mut c_void;
     fn realloc(p: *mut c_void, size: usize) -> *mut c_void;
     fn free(p: *mut c_void);
-    fn memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void;
     fn memset(dst: *mut c_void, c: i32, n: usize) -> *mut c_void;
     fn strlen(s: *const c_char) -> usize;
     fn strcmp(a: *const c_char, b: *const c_char) -> i32;
@@ -2515,14 +2530,48 @@ extern "C" fn guest_abort() -> ! {
     std::process::abort()
 }
 
+pub(crate) fn pear_dyld_flush_icache(start: *mut u8, len: usize) {
+    pear_dyld::flush_icache(start, len);
+}
+
+/// Maps an address to `image + offset` for crash reports.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn describe_guest_addr(addr: usize) -> String {
+    if let Ok(guard) = LOADED_IMAGES.try_lock() {
+        for img in guard.iter() {
+            if addr >= img.addr_start && addr < img.addr_end {
+                let name = img.name.to_string_lossy();
+                let base = name.rsplit('/').next().unwrap_or(&name).to_string();
+                return format!("{addr:#x} ({base} + {:#x})", addr - img.header);
+            }
+        }
+    }
+    let mut info = DlInfo {
+        dli_fname: std::ptr::null(),
+        dli_fbase: std::ptr::null_mut(),
+        dli_sname: std::ptr::null(),
+        dli_saddr: std::ptr::null_mut(),
+    };
+    if addr != 0 && unsafe { dladdr(addr as *const c_void, &mut info) } != 0 && !info.dli_fname.is_null() {
+        let f = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) }.to_string_lossy();
+        let base = f.rsplit('/').next().unwrap_or(&f).to_string();
+        return format!("{addr:#x} ({base}+{:#x})", addr - info.dli_fbase as usize);
+    }
+    format!("{addr:#x}")
+}
+
 pub fn install_crash_diagnostics() {
+    #[cfg(target_os = "linux")]
+    if darwin_linux::install_crash_diagnostics() {
+        return;
+    }
     unsafe {
-        for sig in [4, 6, 10, 11] {
-            // SIGILL=4, SIGABRT=6, SIGBUS=10(macOS)/7(linux), SIGSEGV=11
+        // SIGILL=4, SIGABRT=6, SIGSEGV=11; SIGBUS is 10 on Darwin, 7 on Linux
+        // (where 10 is SIGUSR1 and must not be hijacked).
+        let bus = if cfg!(target_os = "linux") { 7 } else { 10 };
+        for sig in [4, 6, bus, 11] {
             signal(sig, pear_crash_handler as *const () as usize);
         }
-        #[cfg(target_os = "linux")]
-        signal(7, pear_crash_handler as *const () as usize);
     }
 }
 
@@ -3047,6 +3096,25 @@ mod darwin_varargs {
     }
 }
 
+static HOST_PASSTHROUGH_TRACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_PASSTHROUGH: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeMap<String, bool>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Enables recording of every guest import that falls through to the host C
+/// library via `dlsym(RTLD_DEFAULT)`. On macOS these resolve against Darwin's
+/// own libSystem (same ABI as iOS); on Linux they resolve against glibc, whose
+/// struct layouts, flag values and errno numbers differ, or not at all. The
+/// recorded set is therefore the Linux-portability work list.
+pub fn set_host_passthrough_trace(on: bool) {
+    HOST_PASSTHROUGH_TRACE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns `(symbol, resolved_on_this_host)` for every host passthrough seen
+/// since tracing was enabled.
+pub fn host_passthrough_symbols() -> Vec<(String, bool)> {
+    HOST_PASSTHROUGH.lock().unwrap().iter().map(|(k, v)| (k.clone(), *v)).collect()
+}
+
 fn libc_dlsym(macho_sym: &str) -> Option<usize> {
     let cname = macho_sym.strip_prefix('_')?;
     let cstr = std::ffi::CString::new(cname).ok()?;
@@ -3055,6 +3123,9 @@ fn libc_dlsym(macho_sym: &str) -> Option<usize> {
     #[cfg(not(target_os = "macos"))]
     let default_handle = std::ptr::null_mut();
     let ptr = unsafe { dlsym(default_handle, cstr.as_ptr()) };
+    if HOST_PASSTHROUGH_TRACE.load(std::sync::atomic::Ordering::Relaxed) {
+        HOST_PASSTHROUGH.lock().unwrap().insert(macho_sym.to_string(), !ptr.is_null());
+    }
     if ptr.is_null() { None } else { Some(ptr as usize) }
 }
 
@@ -3110,6 +3181,16 @@ extern "C" fn guest_dlsym(handle: *mut c_void, sym: *const c_char) -> *mut c_voi
     if lib_hint.is_some() || h_val == GUEST_DL_FLAT_HANDLE {
         return std::ptr::null_mut();
     }
+    // Darwin pseudo-handles: RTLD_NEXT (-1), RTLD_DEFAULT (-2), RTLD_SELF (-3),
+    // RTLD_MAIN_ONLY (-5). glibc only knows 0 / -1 and treats anything else as
+    // a `link_map *`, so they must never reach the host dlsym on Linux.
+    #[cfg(not(target_os = "macos"))]
+    if matches!(h_val as isize, -5..=-1) {
+        if std::env::var_os("PEAR_DL_TRACE").is_some() {
+            eprintln!("[pear-runtime] dlsym({}, {name}) -> NULL", h_val as isize);
+        }
+        return std::ptr::null_mut();
+    }
     unsafe { dlsym(handle, sym) }
 }
 
@@ -3158,7 +3239,17 @@ extern "C" fn tls_errno_ptr() -> *mut i32 {
 }
 
 extern "C" fn memcpy_chk(dst: *mut c_void, src: *const c_void, n: usize, _dstlen: usize) -> *mut c_void {
-    unsafe { memcpy(dst, src, n) }
+    darwin_memcpy(dst, src, n)
+}
+
+/// Apple's arm64 `memcpy` is an alias of `memmove` (`_platform_memmove`), so
+/// guest code may copy between overlapping ranges and rely on it (e.g. in-place
+/// decoders). glibc's `memcpy` does not handle overlap.
+extern "C" fn darwin_memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void {
+    if n != 0 && dst as usize != src as usize {
+        unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, n) };
+    }
+    dst
 }
 
 #[repr(C)]
@@ -3278,7 +3369,11 @@ extern "C" fn pthread_mach_thread_np_impl(t: usize) -> u32 {
         }
         return unsafe { pthread_mach_thread_np(t) };
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        darwin_libc::mach_linux::port_for_pthread(t)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         static NEXT_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
         static MAP: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<usize, u32>>> =
@@ -3522,6 +3617,13 @@ extern "C" fn sysctlbyname_impl(
                 write_sysctl_bytes(bytes, oldp, oldlenp)
             }
             _ => {
+                if std::env::var_os("PEAR_SYSCTL_TRACE").is_some() {
+                    eprintln!("[PearRuntime][sysctl] unhandled sysctlbyname({key})");
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(v) = darwin_linux::hw_optional(&key) {
+                    return write_sysctl_bytes(&v.to_ne_bytes(), oldp, oldlenp);
+                }
                 #[cfg(target_os = "macos")]
                 if let Some(addr) = libc_dlsym("_sysctlbyname") {
                     let f: extern "C" fn(
@@ -3685,6 +3787,8 @@ fn register_loaded_image(img: &pear_dyld::LoadedImage, fallback_name: &str) {
         addr_end,
         name: cstr,
     });
+    drop(guard);
+    darwin_libc::notify_image_added(header, slide);
 }
 
 unsafe extern "C" fn guest_dladdr(addr: *const c_void, info: *mut DlInfo) -> i32 {
@@ -3760,9 +3864,10 @@ mod darwin_pthread {
     const DARWIN_MUTEX_RECURSIVE_SIG: u32 = 0x32AA_ABA2;
     const DARWIN_PTHREAD_MUTEX_RECURSIVE: c_int = 2;
     const DARWIN_PTHREAD_CREATE_DETACHED: c_int = 2;
+    // Returned straight to Darwin guests, so these are Darwin errno values.
     const LINUX_EBUSY: c_int = 16;
     const LINUX_EINVAL: c_int = 22;
-    const LINUX_ETIMEDOUT: c_int = 110;
+    const LINUX_ETIMEDOUT: c_int = 60;
 
     #[repr(C)]
     pub struct DarwinTimespec {
@@ -4055,16 +4160,35 @@ mod darwin_pthread {
         } else {
             thread_attrs().lock().unwrap().get(&(attr as usize)).copied().unwrap_or(false)
         };
-        if detached {
+        // On Linux every guest thread registers its Mach thread port before
+        // running guest code (task_threads / thread_suspend for GCs).
+        #[cfg(target_os = "linux")]
+        let (start, arg) = {
+            let boxed = Box::new(crate::darwin_libc::mach_linux::Start { start, arg });
+            (
+                crate::darwin_libc::mach_linux::thread_start as extern "C" fn(*mut c_void) -> *mut c_void,
+                Box::into_raw(boxed) as *mut c_void,
+            )
+        };
+        // Host PTHREAD_CREATE_DETACHED: 1 on Linux, 2 on Darwin.
+        let host_detached: c_int = if cfg!(target_os = "macos") { 2 } else { 1 };
+        let rc = if detached {
             let mut linux_attr = [0usize; 16];
             real_attr_init(linux_attr.as_mut_ptr() as *mut c_void);
-            real_attr_setdetachstate(linux_attr.as_mut_ptr() as *mut c_void, 1);
+            real_attr_setdetachstate(linux_attr.as_mut_ptr() as *mut c_void, host_detached);
             let rc = real_pthread_create(thread, linux_attr.as_ptr() as *const c_void, start, arg);
             real_attr_destroy(linux_attr.as_mut_ptr() as *mut c_void);
             rc
         } else {
             real_pthread_create(thread, std::ptr::null(), start, arg)
+        };
+        #[cfg(target_os = "linux")]
+        if rc != 0 {
+            drop(Box::from_raw(arg as *mut crate::darwin_libc::mach_linux::Start));
         }
+        #[cfg(target_os = "linux")]
+        let rc = crate::darwin_libc::errno_l2d(rc);
+        rc
     }
 
     pub unsafe extern "C" fn cond_timedwait_relative_np(
@@ -4510,6 +4634,32 @@ extern "C" fn dispatch_source_create_impl(_t: *const c_void, _h: usize, _m: usiz
 extern "C" fn dispatch_noop_1(_a: *mut c_void) {}
 extern "C" fn dispatch_noop_2(_a: *mut c_void, _b: *mut c_void) {}
 extern "C" fn dispatch_source_testcancel_impl(_s: *const c_void) -> isize { 0 }
+extern "C" fn dispatch_zero_1(_s: *const c_void) -> usize { 0 }
+
+/// Queue-specific context. Every pear queue currently executes on the
+/// calling thread, so the "current queue" for `dispatch_get_specific` is any
+/// queue that has the key (queues are aliases of one serial context).
+static DISPATCH_SPECIFICS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(usize, usize), usize>>,
+> = std::sync::LazyLock::new(Default::default);
+extern "C" fn dispatch_queue_set_specific_impl(q: *const c_void, key: *const c_void, ctx: *mut c_void, _dtor: *const c_void) {
+    let mut m = DISPATCH_SPECIFICS.lock().unwrap();
+    if ctx.is_null() {
+        m.remove(&(q as usize, key as usize));
+    } else {
+        m.insert((q as usize, key as usize), ctx as usize);
+    }
+}
+extern "C" fn dispatch_queue_get_specific_impl(q: *const c_void, key: *const c_void) -> *mut c_void {
+    DISPATCH_SPECIFICS.lock().unwrap().get(&(q as usize, key as usize)).copied().unwrap_or(0) as *mut c_void
+}
+extern "C" fn dispatch_get_specific_impl(key: *const c_void) -> *mut c_void {
+    let m = DISPATCH_SPECIFICS.lock().unwrap();
+    m.get(&(&raw const DISPATCH_MAIN_Q as usize, key as usize))
+        .or_else(|| m.iter().find(|((_, k), _)| *k == key as usize).map(|(_, v)| v))
+        .copied()
+        .unwrap_or(0) as *mut c_void
+}
 extern "C" fn os_log_create_impl(_sub: *const c_char, _cat: *const c_char) -> *const c_void {
     &raw const OS_LOG_STUB as *const c_void
 }
@@ -4574,9 +4724,21 @@ extern "C" fn darwin_mmap_impl(
     if (darwin_flags & 0x0002) != 0 { linux_flags |= 0x02; } // MAP_PRIVATE
     if (darwin_flags & 0x0010) != 0 { linux_flags |= 0x10; } // MAP_FIXED
     if (darwin_flags & 0x1000) != 0 { linux_flags |= 0x20; } // MAP_ANON -> MAP_ANONYMOUS
+    if (darwin_flags & 0x0040) != 0 { linux_flags |= 0x4000; } // MAP_NORESERVE
     if linux_flags == 0 {
         linux_flags = 0x22; // MAP_PRIVATE | MAP_ANONYMOUS fallback
     }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = mmap;
+        // Darwin passes fd -1 for anonymous maps; keep iOS-range addresses.
+        let r = unsafe { darwin_libc::mach_linux::arena::map(addr, len, prot, linux_flags, fd, offset) };
+        if fd >= 0 && darwin_linux::io_trace() {
+            eprintln!("[PearRuntime][io] mmap(len={len:#x}, prot={prot}, flags={darwin_flags:#x}, fd={fd}, off={offset:#x}) = {r:p}");
+        }
+        r
+    }
+    #[cfg(not(target_os = "linux"))]
     unsafe { mmap(addr, len, prot, linux_flags, fd, offset) }
 }
 
@@ -4698,12 +4860,21 @@ unsafe extern "C" fn malloc_create_zone_impl(_start: usize, _flags: u32) -> *mut
     malloc_default_zone_impl()
 }
 unsafe extern "C" fn malloc_zone_malloc_impl(_zone: *mut c_void, sz: usize) -> *mut c_void {
+    #[cfg(target_os = "linux")]
+    return darwin_linux::guest_malloc(sz);
+    #[cfg(not(target_os = "linux"))]
     malloc(sz)
 }
 unsafe extern "C" fn malloc_zone_calloc_impl(_zone: *mut c_void, n: usize, sz: usize) -> *mut c_void {
+    #[cfg(target_os = "linux")]
+    return darwin_linux::guest_calloc(n, sz);
+    #[cfg(not(target_os = "linux"))]
     calloc(n, sz)
 }
 unsafe extern "C" fn malloc_zone_realloc_impl(_zone: *mut c_void, p: *mut c_void, sz: usize) -> *mut c_void {
+    #[cfg(target_os = "linux")]
+    return darwin_linux::guest_realloc(p, sz);
+    #[cfg(not(target_os = "linux"))]
     realloc(p, sz)
 }
 unsafe extern "C" fn malloc_zone_free_impl(_zone: *mut c_void, p: *mut c_void) {
@@ -4716,7 +4887,7 @@ unsafe extern "C" fn malloc_size_impl(ptr: *const c_void) -> usize {
     #[cfg(target_os = "macos")]
     return malloc_size(ptr);
     #[cfg(target_os = "linux")]
-    return malloc_usable_size(ptr as *mut c_void);
+    return darwin_linux::malloc_size_impl(ptr);
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     0
 }
@@ -6060,6 +6231,8 @@ pub fn init() {
     pear_metal_vk::init();
     #[cfg(target_os = "linux")]
     {
+        darwin_linux::init();
+        darwin_libc::mach_linux::self_port();
         let _ = pear_host::install_events(Box::new(DefaultGuestEvents));
         if std::env::var("PEAR_HEADLESS").as_deref() != Ok("1") {
             pear_host_linux::LinuxHost::install().initialize();
@@ -6264,6 +6437,9 @@ pub fn resolve_symbol(library: Option<&str>, symbol: &str) -> Option<usize> {
             "__Unwind_SetIP" => Some(unwind::unwind_set_ip as *const () as usize),
             "___stack_chk_guard" => Some(&raw const STACK_CHK_GUARD as usize),
             "___stack_chk_fail" => Some(stack_chk_fail_trap as *const () as usize),
+            #[cfg(target_os = "linux")]
+            "___error" => Some(darwin_linux::darwin_errno_location as *const () as usize),
+            #[cfg(not(target_os = "linux"))]
             "___error" => Some(tls_errno_ptr as *const () as usize),
             "___memcpy_chk" => Some(memcpy_chk as *const () as usize),
             "___memset_chk" => Some(memset_chk as *const () as usize),
@@ -6324,6 +6500,25 @@ pub fn resolve_symbol(library: Option<&str>, symbol: &str) -> Option<usize> {
             "_dispatch_source_set_timer" => Some(status_ok_stub as *const () as usize),
             "_dispatch_source_create" => Some(dispatch_source_create_impl as *const () as usize),
             "_dispatch_source_testcancel" => Some(dispatch_source_testcancel_impl as *const () as usize),
+            "_dispatch_queue_set_specific" => Some(dispatch_queue_set_specific_impl as *const () as usize),
+            "_dispatch_queue_get_specific" => Some(dispatch_queue_get_specific_impl as *const () as usize),
+            "_dispatch_get_specific" => Some(dispatch_get_specific_impl as *const () as usize),
+            "_dispatch_source_get_data"
+            | "_dispatch_source_get_mask"
+            | "_dispatch_source_get_handle" => Some(dispatch_zero_1 as *const () as usize),
+            "_dispatch_source_set_cancel_handler"
+            | "_dispatch_source_set_registration_handler"
+            | "_dispatch_source_merge_data" => Some(dispatch_noop_2 as *const () as usize),
+            "_dispatch_suspend" | "_dispatch_activate" => Some(dispatch_noop_1 as *const () as usize),
+            "__dispatch_source_type_read"
+            | "__dispatch_source_type_write"
+            | "__dispatch_source_type_data_add"
+            | "__dispatch_source_type_data_or"
+            | "__dispatch_source_type_signal"
+            | "__dispatch_source_type_proc"
+            | "__dispatch_source_type_vnode"
+            | "__dispatch_source_type_mach_recv"
+            | "__dispatch_source_type_memorypressure" => Some(&raw const DISPATCH_QUEUE_ATTR_STUB as usize),
             "_dispatch_group_async"
             | "_dispatch_group_notify" => Some(dispatch_group_async_impl as *const () as usize),
             "_dispatch_group_wait"
@@ -6374,6 +6569,8 @@ pub fn resolve_symbol(library: Option<&str>, symbol: &str) -> Option<usize> {
                 #[cfg(not(target_os = "macos"))]
                 { Some(mach_host_self_impl as *const () as usize) }
             }
+            #[cfg(target_os = "linux")]
+            "_host_statistics64" => darwin_libc::symbol(symbol),
             "_host_info" | "_host_statistics64" => {
                 #[cfg(target_os = "macos")]
                 { libc_dlsym(symbol).or(Some(host_info_stub as *const () as usize)) }
@@ -6420,7 +6617,9 @@ pub fn resolve_symbol(library: Option<&str>, symbol: &str) -> Option<usize> {
             "_vm_page_size" => Some(&raw const VM_PAGE_SIZE_VAL as usize),
             #[cfg(not(target_os = "macos"))]
             "_mmap" => Some(darwin_mmap_impl as *const () as usize),
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
+            "_sysconf" => Some(darwin_linux::sysconf_impl as *const () as usize),
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             "_sysconf" => Some(darwin_sysconf_impl as *const () as usize),
             "_malloc_default_zone" => Some(malloc_default_zone_impl as *const () as usize),
             "_malloc_create_zone" => Some(malloc_create_zone_impl as *const () as usize),
@@ -6459,6 +6658,8 @@ pub fn resolve_symbol(library: Option<&str>, symbol: &str) -> Option<usize> {
             "_pthread_create" => Some(darwin_pthread::thread_create as *const () as usize),
             "_sysctl" => Some(sysctl_impl as *const () as usize),
             "_sysctlbyname" => Some(sysctlbyname_impl as *const () as usize),
+            #[cfg(target_os = "linux")]
+            "_task_info" => darwin_libc::symbol(symbol),
             "_task_info" => Some(task_info_impl as *const () as usize),
             "_thread_policy_set" => Some(thread_policy_set_impl as *const () as usize),
             "__DefaultRuneLocale" => Some(&raw const DEFAULT_RUNE_LOCALE as usize),
@@ -6470,11 +6671,17 @@ pub fn resolve_symbol(library: Option<&str>, symbol: &str) -> Option<usize> {
             "___stdoutp" => Some(&raw const STDOUT_STUB as usize),
             "___stderrp" => Some(&raw const STDERR_STUB as usize),
             "__NSGetExecutablePath" => Some(ns_get_executable_path as *const () as usize),
+            #[cfg(target_os = "linux")]
+            "_malloc" => Some(darwin_linux::guest_malloc as *const () as usize),
+            #[cfg(target_os = "linux")]
+            "_calloc" => Some(darwin_linux::guest_calloc as *const () as usize),
+            #[cfg(target_os = "linux")]
+            "_realloc" => Some(darwin_linux::guest_realloc as *const () as usize),
             "_malloc" => Some(malloc as *const () as usize),
             "_calloc" => Some(calloc as *const () as usize),
             "_realloc" => Some(realloc as *const () as usize),
             "_free" => Some(free as *const () as usize),
-            "_memcpy" => Some(memcpy as *const () as usize),
+            "_memcpy" => Some(darwin_memcpy as *const () as usize),
             "_memset" => Some(memset as *const () as usize),
             "_strlen" => Some(strlen as *const () as usize),
             "_strcmp" => Some(strcmp as *const () as usize),
@@ -6501,8 +6708,11 @@ pub fn resolve_symbol(library: Option<&str>, symbol: &str) -> Option<usize> {
             "_sscanf" => Some(darwin_varargs::darwin_sscanf as *const () as usize),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             "_fscanf" => Some(darwin_varargs::darwin_fscanf as *const () as usize),
-            _ => pear_libobjc::symbol(symbol).or_else(|| libc_dlsym(symbol)),
-        },
+            _ => pear_libobjc::symbol(symbol)
+                .or_else(|| darwin_libc::symbol(symbol))
+                .or_else(|| libc_dlsym(symbol)),
+        }
+        .map(|a| darwin_libc::calltrace::wrap(symbol, a)),
         Some(path) if path.contains("AVFAudio") || path.contains("AVFoundation") => match symbol {
             "_OBJC_CLASS_$_AVAudioSession" => Some(AVAUDIOSESSION_CLASS.ptr() as usize),
             "_OBJC_CLASS_$_AVAudioPlayer" => Some(AVAUDIOPLAYER_CLASS.ptr() as usize),

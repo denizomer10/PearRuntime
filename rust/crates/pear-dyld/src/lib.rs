@@ -29,6 +29,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub use pear_macho;
+/// Synchronises the instruction cache after writing code (stubs, patches).
+pub use memory::flush_icache;
 
 #[derive(Debug)]
 pub enum Error {

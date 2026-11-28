@@ -1,6 +1,6 @@
 # PearRuntime — Development Handoff
 
-**Last updated:** 2026-11-27 (post-Phase 5.19; ready for **Phase 5.20**)
+**Last updated:** 2026-11-29 (Phase 5.22: Linux libSystem portability layer)
 
 Start here for active engineering work. Architecture & historical context live in:
 - [`docs/independence-plan.md`](independence-plan.md) (full dependency inventory, host boundary, M1–M10 + Phases 1–5.19)
@@ -49,6 +49,34 @@ Start here for active engineering work. Architecture & historical context live i
    - **5.19 (`8a85b96`):** Fixed `store()` self-deadlock in `NSDictionary keyEnumerator` & `enum_all_objects` AB/BA lock ordering in [`pear-foundation/src/lib.rs`](../rust/crates/pear-foundation/src/lib.rs).
 
 ---
+
+## 3a. Phase 5.22 — Linux ARM64 Bring-up (2026-11-29)
+
+- `GenshinImpact.app` on Linux ARM64: **0 missing symbols**, boots to `Initializing Metal device caps` → Unity engine → `GameManager Awake`, 451 presented frames, `1280×720` PPM dump (logo scene). Open issue: first-launch `.blk` header decode diverges on Linux (`asr_009`), blocking `Home LoadScene` — see the roadmap's Phase 5.22 notes.
+- Tests: macOS **88/88**, Linux **104/104** (same 12-crate command).
+- New modules: `darwin_abi_tables.rs` (generated), `darwin_libc.rs`, `darwin_linux.rs`, `commoncrypto.rs` in `pear-runtime`.
+
+### Linux verification container
+
+The Apple `container` CLI runs a Debian 12 arm64 box with the repo mounted at `/work`. Use a separate target dir so the macOS `rust/target` is never touched:
+
+```sh
+container system start
+container start pear-linux-box
+container exec pear-linux-box bash -c 'export PATH=/usr/local/cargo/bin:$PATH CARGO_TARGET_DIR=/root/tgt; cd /work/rust && cargo build --release -p pear-runtime --bin pearruntime'
+container exec pear-linux-box bash -c 'cd /work && PEAR_HEADLESS=1 PEAR_HEADLESS_FRAMES=450 PEAR_DUMP_FRAME=/tmp/g.ppm /root/tgt/release/pearruntime build/host-apps/GenshinImpact.payload/Payload/GenshinImpact.app'
+```
+
+### Diagnostic knobs
+
+| Knob | Effect |
+| --- | --- |
+| `pearruntime <app> --list-host-passthrough` | Lists guest imports that fall through to the host C library (`MISSING` = unresolved on this host) — the Linux work list |
+| `PEAR_PORTABLE_LIBSYSTEM=1` | macOS only: use the portable Darwin-API emulations (CommonCrypto, OSAtomic, getsectiondata, …) instead of the host's |
+| `PEAR_CALL_TRACE=<path substring>` | After the guest opens a matching file, log the next 4000 libSystem calls with x0–x3 (both hosts; diff the logs) |
+| `PEAR_IO_TRACE=1` | Linux: log `open`/`fcntl`/file `mmap`/`read`/`pread`/`lseek` |
+| `PEAR_GUEST_CRASH_HANDLERS=0` | Linux: keep pear's crash report (pc/lr/regs/fp chain with image offsets) for SIGSEGV/SIGBUS instead of the guest's crash reporter |
+| `PEAR_SYSCTL_TRACE=1`, `PEAR_DL_TRACE=1`, `PEAR_OBJC_TRACE_NULL_IMP=1` | Log unhandled `sysctlbyname` names, unresolved Darwin `dlsym` pseudo-handle lookups, NULL IMPs installed at runtime |
 
 ## 4. Exact Build, Test & Probe Commands
 
@@ -104,4 +132,5 @@ python3 tools/host-abi-census.py build/host --compare <prev.json>
 - **47-bit User VA Space (`objc4` compatibility):** Linux `aarch64` maps near `2^48`, whereas Apple Objective-C class-pointer bitmasks strip bits `>= 47`. [`pear-dyld`](../rust/crates/pear-dyld) intentionally maps images below `2^47`; preserve this invariant.
 - **No `sdiv` Inside Pixel Loops:** In [`pear-metal-vk/src/objc_metal.rs`](../rust/crates/pear-metal-vk/src/objc_metal.rs), monomorphized `#[inline(never)] rasterize_textured_span<POT, BLEND, MODULATE>` functions avoid LLVM emitting hardware `sdiv` instructions per pixel; inspect generated ARM64 (`otool -tV`) if modifying the rasterizer inner loop.
 - **Lock Ordering Around `pear-foundation` Store:** Never allocate NSObjects (`nsstring_from_rust`, `alloc_with_backing`) while holding `store().lock()`; snapshot keys/values and drop the store mutex first (`Phase 5.19`).
+- **Darwin ABI on Linux (Phase 5.22):** Darwin arm64 passes *all* variadic arguments on the stack — every variadic import needs a trampoline (`ldr x2, [sp]` / `mov xN, sp`). Guest allocations must stay in iOS-sized address space (guest `mmap` → low arena). Darwin `MADV_DONTNEED` keeps contents; Linux's discards them. `malloc_size` follows Darwin size classes. `___chkstk_darwin` takes the size in **x9** and may only clobber x16/x17. Regenerate constant tables with `tools/darwin-linux-abi/gen.py` (probe compiled on both hosts) instead of hand-typing values.
 - **Zsh `multios` Pitfall:** `cmd 2>&1 >/dev/null | grep ...` pipes stdout too under zsh; redirect explicitly to a log file when capturing traces.

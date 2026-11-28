@@ -2723,12 +2723,27 @@ fn canonical_bundle_path(raw: &str) -> String {
         .into_owned()
 }
 
+/// Apple system frameworks are provided by pear-runtime itself, so their
+/// bundles exist for the guest even when the host has no such directory
+/// (Linux). Engines probe them, e.g. Unity checks
+/// `[[NSBundle bundleWithPath:@"/System/Library/Frameworks/Metal.framework"] load]`
+/// before selecting Metal.
+pub fn is_virtual_system_bundle(path: &str) -> bool {
+    let p = path.trim_end_matches('/');
+    (p.starts_with("/System/Library/Frameworks/") || p.starts_with("/System/Library/PrivateFrameworks/"))
+        && p.ends_with(".framework")
+}
+
+fn bundle_path_exists(p: &str) -> bool {
+    std::path::Path::new(p).exists() || is_virtual_system_bundle(p)
+}
+
 fn get_or_create_bundle_for_path(raw_path: &str, require_exists: bool) -> Id {
     let clean = raw_path.strip_prefix("file://").unwrap_or(raw_path).trim();
     if clean.is_empty() {
         return std::ptr::null_mut();
     }
-    if require_exists && !std::path::Path::new(clean).exists() {
+    if require_exists && !bundle_path_exists(clean) {
         return std::ptr::null_mut();
     }
     let canon = canonical_bundle_path(clean);
@@ -2881,7 +2896,7 @@ extern "C" fn bundle_init_with_path(this: Id, _: Sel, path: Id) -> Id {
     let Some(p) = extract_file_path_arg(path) else {
         return std::ptr::null_mut();
     };
-    if !std::path::Path::new(&p).exists() {
+    if !bundle_path_exists(&p) {
         return std::ptr::null_mut();
     }
     let canon = canonical_bundle_path(&p);
@@ -5406,15 +5421,20 @@ extern "C" fn fm_attributes_of_item(_self: Id, _cmd: Sel, path: Id, _err: *mut I
     unsafe { alloc_with_backing(NSDICTIONARY_CLASS.ptr(), Backing::Dict(map)) }
 }
 
-fn pear_container_dir(dir: usize) -> String {
-    let base = std::env::var("PEAR_CONTAINER_DIR").unwrap_or_else(|_| {
+/// Root of the guest's sandbox container (iOS `NSHomeDirectory()`).
+pub fn container_home() -> String {
+    std::env::var("PEAR_CONTAINER_DIR").unwrap_or_else(|_| {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
         if cfg!(target_os = "macos") {
             format!("{home}/Library/Application Support/PearRuntime/Container")
         } else {
             format!("{home}/.local/share/PearRuntime/Container")
         }
-    });
+    })
+}
+
+fn pear_container_dir(dir: usize) -> String {
+    let base = container_home();
     let sub = match dir {
         5 => "Library",
         9 => "Documents",

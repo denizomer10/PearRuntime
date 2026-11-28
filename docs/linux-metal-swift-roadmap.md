@@ -1,6 +1,6 @@
 # PearRuntime Linux ARM64 Yol Haritası: Modern 64-bit Metal + Swift iOS Oyunları
 
-**Son güncelleme:** 2026-11-27 (Faz 5.19 sonrası; HEAD: `main`)
+**Son güncelleme:** 2026-11-29 (Faz 5.22: Linux libSystem taşınabilirlik katmanı)
 
 Bu belge, PearRuntime'ın saf-Rust ve taşınabilir çalışma zamanı yığını ([`pear-dyld`](../rust/crates/pear-dyld), [`pear-libobjc`](../rust/crates/pear-libobjc), [`pear-swift-rt`](../rust/crates/pear-swift-rt), [`pear-foundation`](../rust/crates/pear-foundation), [`pear-metal-vk`](../rust/crates/pear-metal-vk), [`pear-host-linux`](../rust/crates/pear-host-linux), [`pear-runtime`](../rust/crates/pear-runtime)) üzerinde **Metal + Swift** kullanan modern 64-bit iOS oyunlarını (birincil doğrulama hedefi: **Genshin Impact v7.2.0**) çalıştırmak için kurulan mimari katmanları ve aşamalı ilerleme durumunu özetler.
 
@@ -87,10 +87,28 @@ Ek envanter verileri:
   - Unity `il2cpp` ve `UnityAppController` tam başlatması (`GameManager Awake -> ShowLogo -> Home LoadScene -> LoginMainPageContext OnPreInit -> InitServerDispatch`).
   - `PEAR_NET_TRACE=1` telemetrisi ve gerçek `NSURLConnection` HTTPS akışı ile `https://dispatchosglobal.yuanshen.com/query_region_list` sunucusundan `status=200`, `3020` bayt yanıt alınıp `NetworkManager OnConnectGlobalDispatch` aşamasına geçildi.
   - `NSDictionary keyEnumerator` içindeki `store()` kilitlenmesinin giderilmesiyle (`Phase 5.19`) açılış akışı ilerledi ve ilk `1280×720` oyun içi UI penceresi çizildi (`Network error / Failed to connect to the server 4204 / Confirm` diyalog ekranı).
-- **Sıradaki Adımlar (Faz 5.20+):**
+- **Sıradaki Adımlar (Faz 5.20+; Linux durumu için Faz 5.22'ye bakın):**
   1. `OnConnectGlobalDispatch` sonrası ortaya çıkan `4204` bağlantı/çözümleme hatasının kaynağını ([`security.rs`](../rust/crates/pear-runtime/src/security.rs) içindeki `sec_key_copy_passthrough` RSA `SecKey` düzeneği veya takip eden `query_cur_region` / TLS / başlık akışı) gidermek.
   2. `sample` profilinde öne çıkan `rasterize_textured_span` sıcak noktası için `1:1` opak tarama-satırı `memcpy` hızlı yolunu eklemek ve donanım Vulkan / Mesa Lavapipe shader yürütmesini tam sahne çizimine taşımak.
   3. Tam doğrulamayı Linux ARM64 Vulkan penceresinde uçtan uca tekrarlamak.
+
+### Faz 5.22 — Linux ARM64 libSystem Taşınabilirlik Katmanı (**Tamamlandı**)
+
+macOS'ta pear-runtime'ın kendisi sağlamadığı libSystem importları konak libSystem'e (iOS ile aynı ABI) düşüyordu; Linux'ta bu düşüş glibc'ye gider. Yeni `pearruntime <app> --list-host-passthrough` ölçümüyle Genshin'de Linux'a özgü **131 eksik çağrı** ve glibc'de bulunup ABI'si farklı **~300 çağrı** belirlendi ve kapatıldı:
+
+| Katman | Dosya | İçerik |
+| --- | --- | --- |
+| ABI tabloları | [`darwin_abi_tables.rs`](../rust/crates/pear-runtime/src/darwin_abi_tables.rs) | errno, sinyal, `O_*`/`F_*`, `SA_*`, `SO_*`/`TCP_*`/`IP*`, `AI_*`/`EAI_*`, `LC_*`, `_SC_*`, `RLIMIT_*` vb. — macOS SDK ve glibc başlıklarından ölçülerek üretilir ([`tools/darwin-linux-abi`](../tools/darwin-linux-abi)) |
+| Darwin-özel API'ler | [`darwin_libc.rs`](../rust/crates/pear-runtime/src/darwin_libc.rs) | `OSAtomic*`/`OSSpinLock*`, `getsectiondata`/`getsegmentdata`, `_dyld_register_func_for_*`, `strhash(3)`, `unw_*`, `___chkstk_darwin`, Park–Miller `rand()`, Darwin `malloc_size` boyut sınıfları; Linux Mach katmanı: `thread_suspend`/`thread_get_state`/`task_threads` (sinyal tabanlı, GC stop-the-world için), Mach semaphore, `vm_allocate`/`vm_map` (memfd ile takma ad), `vm_region*`, `host_*`/`task_info` istatistikleri, istisna portları |
+| ABI çevirisi | [`darwin_linux.rs`](../rust/crates/pear-runtime/src/darwin_linux.rs) | errno hücresi, yığından variadic (`open`/`fcntl`/`ioctl`/`syscall`/`asprintf`/`*_l`), `stat`/`dirent`/`statfs`/`statvfs`, `sigaction` + `siginfo`/`ucontext` çevirisi, 192 baytlık `jmp_buf`, `pthread_once`/rwlock başlatıcıları, soketler (`sockaddr`, `msghdr`/cmsg, sockopt, `getaddrinfo`, `getifaddrs`), locale `*_l`, `uname`/`getpwuid`/`sysconf`/`confstr`, `MADV_DONTNEED` anlamı, fenv |
+| CommonCrypto | [`commoncrypto.rs`](../rust/crates/pear-runtime/src/commoncrypto.rs) | MD5/SHA-1/SHA-2, HMAC, PBKDF2, AES (ECB/CBC/CTR/CFB/OFB), `CCCryptor*` |
+| Swift | [`pear-swift-rt/src/metadata.rs`](../rust/crates/pear-swift-rt/src/metadata.rs) | `swift_getOpaqueTypeConformance(2)`, `swift_getOpaqueTypeMetadata(2)`, `swift_stdlib_isStackAllocationSafe` |
+
+Diğer Linux düzeltmeleri: guest `mmap`/`vm_allocate` istekleri iOS adres modeline uygun düşük bir arenaya (0x4_0000_0000–0xF_C000_0000) yerleşir; Darwin `dlsym` sözde tutamakları (`RTLD_DEFAULT` = -2) glibc'ye ulaşmaz; Apple sistem framework paketleri (`/System/Library/Frameworks/*.framework`) sanal olarak vardır (Unity'nin Metal seçimi); `mach_msg` alımı zaman aşımı yoksa bloklar; `memcpy` çakışmalara karşı güvenli (Apple'da `memmove` takma adı).
+
+**Ölçülen sonuç (Linux ARM64, Debian 12 kabı, 4 vCPU / 1 GB):** `--list-missing-summary` → **0 eksik sembol**; headless açılış: imajlar → initializer'lar → `UIApplicationMain` → `SceneDelegate` → `Initializing Metal device caps` → Unity 2017.4 motoru → `GameManager Awake`, 451 kare sunum ve 1280×720 kare dökümü (HoYoverse logo sahnesi). Testler: macOS **88/88**, Linux **104/104**.
+
+**Açık konu (Faz 5.23):** Linux'ta ilk açılışta `Data/Raw/20527480.blk` ve `blocks/00/3104974{0,1}.blk` başlık çözümü farklı sonuç veriyor (`asr_009 Unreasonable content file num`), bu yüzden `Home LoadScene`'e geçilemiyor. macOS'ta (taze konteyner ve `PEAR_PORTABLE_LIBSYSTEM=1` dahil) aynı dosyalar başarıyla çözülüyor. Ayrışma, 0x85 baytlık başlığın kopyalanmasından hemen sonra, libc çağrısı olmadan oluşuyor. Çözücü (`0x1102533ac`) bir genel anahtar tablosu işaretçisine (`0x115af30b8`) dayanıyor. Bu tablonun nerede doldurulduğu `PEAR_CALL_TRACE` ile iki konakta karşılaştırılarak izlenmeli.
 
 ---
 

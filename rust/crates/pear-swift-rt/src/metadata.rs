@@ -921,6 +921,88 @@ pub extern "C" fn swift_get_type_by_mangled_name_in_context(
     anyobject_metadata()
 }
 
+// ---- Opaque result types (`some P`) ----------------------------------------
+//
+// `TargetOpaqueTypeDescriptor` (Swift ABI, `include/swift/ABI/Metadata.h`):
+// a context descriptor (flags u32, parent rel32) whose kind-specific flags
+// (high 16 bits) count trailing `RelativeDirectPointer<const char>` mangled
+// names: the underlying types followed by their conformances. Generic opaque
+// types first carry the generic context header, params and requirements.
+// IRGen emits each entry as a symbolic accessor reference (`\x09` + rel32 to
+// a function taking the generic-argument vector), which the runtime calls.
+
+unsafe fn opaque_entry(descriptor: *const u8, index: u32) -> *const u8 {
+    if descriptor.is_null() {
+        return std::ptr::null();
+    }
+    let flags = (descriptor as *const u32).read_unaligned();
+    if flags & 0x1f != 8 {
+        return std::ptr::null(); // not ContextDescriptorKind::OpaqueType
+    }
+    let count = flags >> 16;
+    if index >= count {
+        return std::ptr::null();
+    }
+    let mut p = descriptor.add(8);
+    if flags & 0x80 != 0 {
+        let num_params = (p as *const u16).read_unaligned() as usize;
+        let num_reqs = (p.add(2) as *const u16).read_unaligned() as usize;
+        let gflags = (p.add(6) as *const u16).read_unaligned();
+        if gflags & !1 != 0 {
+            return std::ptr::null(); // inverted-protocol / value generics: unsupported layout
+        }
+        p = p.add(8);
+        p = p.add((num_params + 3) & !3);
+        p = p.add(num_reqs * 12);
+        if gflags & 1 != 0 {
+            let num_packs = (p as *const u16).read_unaligned() as usize;
+            p = p.add(4 + num_packs * 8);
+        }
+    }
+    let field = p.add(index as usize * 4);
+    let rel = (field as *const i32).read_unaligned();
+    field.offset(rel as isize)
+}
+
+unsafe fn resolve_opaque_entry(arguments: *const *const c_void, descriptor: *const u8, index: u32) -> *const c_void {
+    let name = opaque_entry(descriptor, index);
+    if name.is_null() {
+        return std::ptr::null();
+    }
+    for start in [name, name.wrapping_sub(1)] {
+        if *start == 0x09 {
+            let rel = (start.add(1) as *const i32).read_unaligned();
+            let accessor = start.add(1).offset(rel as isize);
+            let f: extern "C" fn(*const *const c_void) -> *const c_void = std::mem::transmute(accessor);
+            return f(arguments);
+        }
+    }
+    let len = std::ffi::CStr::from_ptr(name as *const c_char).to_bytes().len();
+    swift_get_type_by_mangled_name_in_context(name as *const c_char, len, descriptor as *const c_void, arguments)
+}
+
+pub unsafe extern "C" fn swift_get_opaque_type_conformance(
+    arguments: *const *const c_void,
+    descriptor: *const u8,
+    index: u32,
+) -> *const c_void {
+    resolve_opaque_entry(arguments, descriptor, index)
+}
+
+pub unsafe extern "C" fn swift_get_opaque_type_metadata(
+    _request: usize,
+    arguments: *const *const c_void,
+    descriptor: *const u8,
+    index: u32,
+) -> MetadataResponse {
+    MetadataResponse { value: resolve_opaque_entry(arguments, descriptor, index), state: 0 }
+}
+
+/// Heap fallback is always correct for `withUnsafeTemporaryAllocation`.
+pub extern "C" fn swift_stdlib_is_stack_allocation_safe(_bytes: usize, _align: usize) -> bool {
+    false
+}
+
 pub extern "C" fn swift_check_metadata_state(_req: usize, ty: *const c_void) -> MetadataResponse {
     MetadataResponse {
         value: ty,
@@ -1343,6 +1425,13 @@ pub fn metadata_symbol(name: &str) -> Option<usize> {
         "_swift_getTupleTypeLayout2" => f(swift_get_tuple_type_layout2 as *const ()),
         "_swift_getTypeByMangledNameInContext" => f(swift_get_type_by_mangled_name_in_context as *const ()),
         "_swift_checkMetadataState" => f(swift_check_metadata_state as *const ()),
+        "_swift_getOpaqueTypeConformance" | "_swift_getOpaqueTypeConformance2" => {
+            f(swift_get_opaque_type_conformance as *const ())
+        }
+        "_swift_getOpaqueTypeMetadata" | "_swift_getOpaqueTypeMetadata2" => {
+            f(swift_get_opaque_type_metadata as *const ())
+        }
+        "_swift_stdlib_isStackAllocationSafe" => f(swift_stdlib_is_stack_allocation_safe as *const ()),
         // Conformance & casts
         "_swift_getWitnessTable" => f(swift_get_witness_table as *const ()),
         "_swift_conformsToProtocol" => f(swift_conforms_to_protocol as *const ()),

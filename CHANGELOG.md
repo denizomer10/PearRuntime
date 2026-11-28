@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Linux ARM64: a libSystem portability layer in `pear-runtime` replaces the
+  host-libc fallthrough that only matched on macOS. Darwin-only APIs (Mach
+  thread suspension and semaphores, VM regions, OSAtomic, getsectiondata,
+  dyld image callbacks, strhash, unw_*, CommonCrypto) are emulated, and glibc
+  calls with a different ABI are translated (errno, stack-passed variadics,
+  stat/dirent/statfs, sigaction contexts, jmp_buf, pthread_once/rwlock
+  initializers, sockets, locales, sysconf/rlimit, MADV_DONTNEED, malloc size
+  classes). Genshin Impact reports 0 missing symbols on Linux and boots to the
+  Unity engine with Metal rendering. `--list-host-passthrough`,
+  `PEAR_CALL_TRACE` and related knobs help find the remaining differences.
+- `pthread_cond_timedwait` returns Darwin `ETIMEDOUT` (60), detached guest
+  threads are created detached on macOS, and `memcpy` tolerates overlap as
+  Apple's does.
+
 - The Mac Catalyst runtime is Rust end to end (`rust/crates/pear-catalyst`):
   the remaining Objective-C++ modules (core bootstrap and logging, keymapper,
   GameController bridge, virtual gamepad, touch synthesis, consent and cloud

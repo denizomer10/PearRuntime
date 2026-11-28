@@ -178,6 +178,7 @@ unsafe extern "C" fn class_respond_to_selector(cls: *const ClassT, s: Sel) -> bo
     !cls.is_null() && runtime::lookup(cls, s).is_some()
 }
 unsafe extern "C" fn class_add_method(cls: *const ClassT, s: Sel, imp: Imp, _types: *const c_char) -> bool {
+    reflection::trace_null_imp("class_addMethod", s, imp);
     if cls.is_null() || runtime::own_method(cls, s).is_some() {
         return false;
     }

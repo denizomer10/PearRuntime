@@ -45,7 +45,7 @@ fn resolve_executable(input: &str) -> PathBuf {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
-        eprintln!("Usage: pearruntime <macho-binary-or-.app> [--plan] [--inspect-only] [--check-load] [--list-missing] [--list-missing-summary] [--window-test]");
+        eprintln!("Usage: pearruntime <macho-binary-or-.app> [--plan] [--inspect-only] [--check-load] [--list-missing] [--list-missing-summary] [--list-host-passthrough] [--window-test]");
         process::exit(if args.is_empty() { 2 } else { 0 });
     }
     if args.iter().any(|a| a == "--window-test") {
@@ -93,6 +93,7 @@ fn main() {
     let check_load = args.iter().any(|a| a == "--check-load");
     let list_missing = args.iter().any(|a| a == "--list-missing");
     let list_missing_summary = args.iter().any(|a| a == "--list-missing-summary");
+    let list_passthrough = args.iter().any(|a| a == "--list-host-passthrough");
 
     let bytes = match fs::read(&exe_path) {
         Ok(b) => b,
@@ -137,6 +138,10 @@ fn main() {
             }
         }
     }
+
+    // The whole executable can be hundreds of MB (GenshinImpact: 378 MB);
+    // pear-dyld re-reads it, so release this copy before loading.
+    drop(bytes);
 
     if let Some(ref p) = plan {
         if p.api_tier == pear_runtime::pear_jit::ApiTier::Ios32 {
@@ -197,7 +202,7 @@ fn main() {
             let target_arg = fs::canonicalize(&args[0]).unwrap_or_else(|_| PathBuf::from(&args[0]));
             cmd.arg(target_arg);
             for extra in args.iter().skip(1) {
-                if !matches!(extra.as_str(), "--plan" | "--inspect-only" | "--check-load" | "--list-missing" | "--list-missing-summary" | "--window-test") {
+                if !matches!(extra.as_str(), "--plan" | "--inspect-only" | "--check-load" | "--list-missing" | "--list-missing-summary" | "--list-host-passthrough" | "--window-test") {
                     cmd.arg(extra);
                 }
             }
@@ -214,8 +219,11 @@ fn main() {
     let opts = pear_dyld::Options {
         allow_missing: true,
     };
-    if check_load || list_missing || list_missing_summary {
+    if check_load || list_missing || list_missing_summary || list_passthrough {
         pear_runtime::init();
+        if list_passthrough {
+            pear_runtime::set_host_passthrough_trace(true);
+        }
         let missing = std::sync::Mutex::new(std::collections::BTreeSet::<String>::new());
         let resolver = |lib: Option<&str>, sym: &str| {
             let r = pear_runtime::resolve_symbol(lib, sym);
@@ -295,6 +303,15 @@ fn main() {
                         for entry in filtered.iter().take(60) {
                             println!("  {entry}");
                         }
+                    }
+                }
+                if list_passthrough {
+                    pear_runtime::set_host_passthrough_trace(false);
+                    let pt = pear_runtime::host_passthrough_symbols();
+                    let unresolved = pt.iter().filter(|(_, ok)| !ok).count();
+                    println!("host libc passthrough ({}; unresolved on this host: {unresolved}):", pt.len());
+                    for (sym, ok) in &pt {
+                        println!("  {} {sym}", if *ok { "ok " } else { "MISSING" });
                     }
                 }
                 return;
