@@ -1163,7 +1163,7 @@ impl Default for HashTableBacking {
 static MAP_TABLES: LazyLock<Mutex<HashMap<usize, MapTableBacking>>> = LazyLock::new(Default::default);
 static HASH_TABLES: LazyLock<Mutex<HashMap<usize, HashTableBacking>>> = LazyLock::new(Default::default);
 static CACHES: LazyLock<Mutex<HashMap<usize, (HashMap<String, usize>, String)>>> = LazyLock::new(Default::default);
-static LOCKS: LazyLock<Mutex<HashMap<usize, std::sync::Arc<(Mutex<(Option<std::thread::ThreadId>, usize, String)>, std::sync::Condvar)>>>> =
+static LOCKS: LazyLock<Mutex<HashMap<usize, std::sync::Arc<(Mutex<(Option<usize>, usize, String)>, std::sync::Condvar)>>>> =
     LazyLock::new(Default::default);
 static OPS: LazyLock<Mutex<HashMap<usize, (Vec<usize>, usize, bool, bool)>>> = LazyLock::new(Default::default);
 static DATE_FORMATTERS: LazyLock<Mutex<HashMap<usize, String>>> = LazyLock::new(Default::default);
@@ -1488,7 +1488,7 @@ extern "C" fn hash_table_all(this: Id, _cmd: pear_libobjc::abi::Sel) -> Id {
     nsarray_from_ids(items)
 }
 
-fn lock_handle(this: Id) -> std::sync::Arc<(Mutex<(Option<std::thread::ThreadId>, usize, String)>, std::sync::Condvar)> {
+fn lock_handle(this: Id) -> std::sync::Arc<(Mutex<(Option<usize>, usize, String)>, std::sync::Condvar)> {
     let mut map = LOCKS.lock().unwrap();
     map.entry(this as usize)
         .or_insert_with(|| std::sync::Arc::new((Mutex::new((None, 0, String::new())), std::sync::Condvar::new())))
@@ -1496,7 +1496,7 @@ fn lock_handle(this: Id) -> std::sync::Arc<(Mutex<(Option<std::thread::ThreadId>
 }
 extern "C" fn nslock_lock(this: Id, _cmd: pear_libobjc::abi::Sel) {
     let h = lock_handle(this);
-    let me = std::thread::current().id();
+    let me = pear_libobjc::thread_token();
     let mut st = h.0.lock().unwrap();
     while st.0.is_some() && st.0 != Some(me) {
         st = h.1.wait(st).unwrap();
@@ -1506,7 +1506,7 @@ extern "C" fn nslock_lock(this: Id, _cmd: pear_libobjc::abi::Sel) {
 }
 extern "C" fn nslock_try_lock(this: Id, _cmd: pear_libobjc::abi::Sel) -> bool {
     let h = lock_handle(this);
-    let me = std::thread::current().id();
+    let me = pear_libobjc::thread_token();
     let mut st = h.0.lock().unwrap();
     if st.0.is_none() || st.0 == Some(me) {
         st.0 = Some(me);

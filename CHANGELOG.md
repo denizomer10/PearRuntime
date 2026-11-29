@@ -12,6 +12,11 @@
   classes). Genshin Impact reports 0 missing symbols on Linux and boots to the
   Unity engine with Metal rendering. `--list-host-passthrough`,
   `PEAR_CALL_TRACE` and related knobs help find the remaining differences.
+- Linux: string-carrying libc++ entry points use Apple's alternate
+  `std::string` layout (`libcxx_abi.rs`); Genshin Impact now reaches its
+  title screen and dispatch request on Linux. Texture uploads size
+  block-compressed sources exactly (no over-read) and skip formats without
+  a CPU decoder; lock ownership no longer uses `std::thread::current()`.
 - `pthread_cond_timedwait` returns Darwin `ETIMEDOUT` (60), detached guest
   threads are created detached on macOS, and `memcpy` tolerates overlap as
   Apple's does.

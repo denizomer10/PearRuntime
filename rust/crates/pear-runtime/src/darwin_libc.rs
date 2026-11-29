@@ -880,8 +880,44 @@ pub mod calltrace {
         F.get_or_init(|| std::env::var("PEAR_CALL_TRACE").ok().filter(|s| !s.is_empty())).as_deref()
     }
 
-    extern "C" fn log(name: *const c_char, a0: u64, a1: u64, a2: u64, a3: u64) {
+    fn only() -> Option<&'static [String]> {
+        static O: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+        O.get_or_init(|| {
+            std::env::var("PEAR_CALL_TRACE_ONLY").ok().map(|v| v.split(',').map(str::to_string).collect())
+        })
+        .as_deref()
+    }
+
+    extern "C" fn log(name: *const c_char, a0: u64, a1: u64, a2: u64, a3: u64, lr: u64) {
         let n = unsafe { CStr::from_ptr(name) }.to_bytes();
+        if let Some(names) = only() {
+            // `PEAR_CALL_TRACE=*` with an allow-list traces from process start.
+            // posix_memalign's result is reported at the thread's next traced call.
+            thread_local! { static PENDING: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+            let pend = PENDING.with(|p| p.replace(0));
+            if pend != 0 {
+                eprintln!("[PearRuntime][call]   -> {:#x}", unsafe { *(pend as *const u64) });
+            }
+            let range = std::env::var("PEAR_CALL_TRACE_SIZE").ok().and_then(|v| {
+                let (lo, hi) = v.split_once('-')?;
+                Some((u64::from_str_radix(lo, 16).ok()?, u64::from_str_radix(hi, 16).ok()?))
+            });
+            let size = if n == b"posix_memalign" { a2 } else { a0 };
+            let in_range = range.is_none_or(|(lo, hi)| (lo..=hi).contains(&size));
+            if names.iter().any(|x| x.as_bytes() == n) && filter() == Some("*") && in_range {
+                eprintln!(
+                    "[PearRuntime][call] {} {a0:#x} {a1:#x} {a2:#x} {a3:#x} <- {}",
+                    String::from_utf8_lossy(n),
+                    crate::describe_guest_addr(lr as usize)
+                );
+                if n == b"posix_memalign" {
+                    PENDING.with(|p| p.set(a0));
+                }
+            }
+            if filter() == Some("*") {
+                return;
+            }
+        }
         if BUDGET.load(Ordering::Relaxed) <= 0 {
             if (n == b"open" || n == b"fopen") && a0 != 0 {
                 let path = unsafe { CStr::from_ptr(a0 as *const c_char) }.to_string_lossy();
@@ -895,8 +931,9 @@ pub mod calltrace {
         }
         BUDGET.fetch_sub(1, Ordering::Relaxed);
         eprintln!(
-            "[PearRuntime][call] {} {a0:#x} {a1:#x} {a2:#x} {a3:#x}",
-            String::from_utf8_lossy(n)
+            "[PearRuntime][call] {} {a0:#x} {a1:#x} {a2:#x} {a3:#x} <- {}",
+            String::from_utf8_lossy(n),
+            crate::describe_guest_addr(lr as usize)
         );
     }
 
@@ -916,6 +953,7 @@ pub mod calltrace {
             "stp q2, q3, [sp, #128]",
             "stp q4, q5, [sp, #160]",
             "stp q6, q7, [sp, #192]",
+            "mov x5, x30",
             "mov x4, x3",
             "mov x3, x2",
             "mov x2, x1",
@@ -936,6 +974,84 @@ pub mod calltrace {
             "ldr x16, [x16]",
             "br x16",
             log = sym log,
+        );
+    }
+
+    // ---- allocation-site history (`PEAR_ALLOC_SITES=1`) -------------------
+
+    static SITES: std::sync::LazyLock<Mutex<std::collections::HashMap<u64, Vec<(u64, Vec<u64>)>>>> =
+        std::sync::LazyLock::new(Default::default);
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    fn alloc_sites_on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("PEAR_ALLOC_SITES").is_some())
+    }
+
+    /// Records `ptr` as allocated by guest code at `lr`.
+    extern "C" fn record_alloc(name: *const c_char, ret: u64, arg0: u64, lr: u64, fp: u64) {
+        let n = unsafe { CStr::from_ptr(name) }.to_bytes();
+        let ptr = if n == b"posix_memalign" {
+            if ret != 0 || arg0 == 0 { return; }
+            unsafe { *(arg0 as *const u64) }
+        } else {
+            ret
+        };
+        if ptr == 0 {
+            return;
+        }
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut frames = vec![lr];
+        let mut f = fp;
+        for _ in 0..8 {
+            if f == 0 || f % 8 != 0 {
+                break;
+            }
+            let (next, ret) = unsafe { (*(f as *const u64), *((f + 8) as *const u64)) };
+            if ret == 0 {
+                break;
+            }
+            frames.push(ret);
+            if next <= f {
+                break;
+            }
+            f = next;
+        }
+        let mut m = SITES.lock().unwrap();
+        let v = m.entry(ptr).or_default();
+        if v.len() >= 4 {
+            v.remove(0);
+        }
+        v.push((seq, frames));
+    }
+
+    /// Guest call stacks that most recently received `ptr` from malloc.
+    pub fn alloc_history(ptr: u64) -> Vec<(u64, Vec<u64>)> {
+        SITES.lock().map(|m| m.get(&ptr).cloned().unwrap_or_default()).unwrap_or_default()
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[unsafe(naked)]
+    unsafe extern "C" fn shared_ret() {
+        core::arch::naked_asm!(
+            "stp x29, x30, [sp, #-48]!",
+            "mov x29, sp",
+            "str x16, [sp, #16]",
+            "str x0, [sp, #32]",
+            "ldr x16, [x16]",
+            "blr x16",
+            "str x0, [sp, #24]",
+            "mov x1, x0",
+            "ldr x16, [sp, #16]",
+            "ldr x0, [x16, #8]",
+            "ldr x2, [sp, #32]",
+            "ldr x3, [x29, #8]",
+            "ldr x4, [x29]",
+            "bl {rec}",
+            "ldr x0, [sp, #24]",
+            "ldp x29, x30, [sp], #48",
+            "ret",
+            rec = sym record_alloc,
         );
     }
 
@@ -986,7 +1102,9 @@ pub mod calltrace {
     /// Wraps a resolved libSystem function when tracing is enabled.
     pub fn wrap(sym: &str, addr: usize) -> usize {
         // ___chkstk_darwin takes its argument in x9 and must keep every register.
-        if !cfg!(target_arch = "aarch64") || filter().is_none() || sym == "___chkstk_darwin" {
+        let alloc_fn = matches!(sym, "_malloc" | "_calloc" | "_realloc" | "_posix_memalign");
+        let want = filter().is_some() || (alloc_sites_on() && alloc_fn);
+        if !cfg!(target_arch = "aarch64") || !want || sym == "___chkstk_darwin" {
             return addr;
         }
         if !is_code(addr) {
@@ -1033,7 +1151,7 @@ pub mod calltrace {
                 let q = (stub + 16) as *mut u64;
                 *q = addr as u64;
                 *q.add(1) = name;
-                *q.add(2) = shared as *const () as u64;
+                *q.add(2) = if alloc_sites_on() && alloc_fn { shared_ret as *const () as u64 } else { shared as *const () as u64 };
                 mprotect(page as *mut c_void, span, 5);
                 crate::pear_dyld_flush_icache(stub as *mut u8, 40);
             }
@@ -1362,7 +1480,12 @@ pub mod mach_linux {
             p
         };
         OWN_PORT.with(|c| c.set(port));
-        OWN_GUARD.with(|g| *g.borrow_mut() = Some(OwnGuard(port)));
+        // During thread teardown the guard's TLS slot may already be gone.
+        let _ = OWN_GUARD.try_with(|g| {
+            if let Ok(mut g) = g.try_borrow_mut() {
+                *g = Some(OwnGuard(port));
+            }
+        });
         port
     }
 
@@ -1800,6 +1923,19 @@ pub mod mach_linux {
             }
             Mutex::new(Some(Free(BTreeMap::from([(BASE, END - BASE)]))))
         });
+
+        /// An 8 MiB thread stack (plus a guard page) inside the guest window.
+        /// Stacks are not reclaimed: guest threads are long-lived.
+        pub fn thread_stack() -> Option<(*mut c_void, usize)> {
+            const SIZE: usize = 8 << 20;
+            let guard = page();
+            let base = unsafe { map(std::ptr::null_mut(), SIZE + guard, 3, MAP_PRIVATE | MAP_ANON, -1, 0) };
+            if base as isize == -1 || !contains(base as usize, SIZE) {
+                return None;
+            }
+            unsafe { mprotect(base, guard, 0) };
+            Some((unsafe { (base as *mut u8).add(guard) } as *mut c_void, SIZE))
+        }
 
         pub fn contains(a: usize, len: usize) -> bool {
             a >= BASE && a.saturating_add(len) <= END

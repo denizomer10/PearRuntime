@@ -359,3 +359,14 @@ pub fn symbol(name: &str) -> Option<usize> {
         _ => message::register_variant(name),
     }
 }
+
+
+/// Stable identifier of the calling OS thread that stays usable while the
+/// thread's Rust TLS is being torn down (guest pthread key destructors run
+/// after it and may still take locks). Not `std::thread::current()`.
+pub fn thread_token() -> usize {
+    extern "C" {
+        fn pthread_self() -> usize;
+    }
+    unsafe { pthread_self() }
+}

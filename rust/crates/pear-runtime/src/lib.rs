@@ -16,6 +16,7 @@ pub use pear_swift_rt;
 pub mod unwind;
 mod darwin_abi_tables;
 pub mod commoncrypto;
+mod libcxx_abi;
 pub mod darwin_libc;
 #[cfg(target_os = "linux")]
 pub mod darwin_linux;
@@ -2535,8 +2536,7 @@ pub(crate) fn pear_dyld_flush_icache(start: *mut u8, len: usize) {
 }
 
 /// Maps an address to `image + offset` for crash reports.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn describe_guest_addr(addr: usize) -> String {
+pub fn describe_guest_addr(addr: usize) -> String {
     if let Ok(guard) = LOADED_IMAGES.try_lock() {
         for img in guard.iter() {
             if addr >= img.addr_start && addr < img.addr_end {
@@ -3876,7 +3876,7 @@ mod darwin_pthread {
     }
 
     struct MtxState {
-        owner: Option<std::thread::ThreadId>,
+        owner: Option<usize>,
         depth: usize,
         recursive: bool,
     }
@@ -3976,7 +3976,7 @@ mod darwin_pthread {
     pub unsafe extern "C" fn mutex_lock(mtx: *mut c_void) -> c_int {
         if mtx.is_null() { return LINUX_EINVAL; }
         let entry = get_or_init_mutex(mtx);
-        let me = std::thread::current().id();
+        let me = pear_libobjc::thread_token();
         let mut st = entry.0.lock().unwrap();
         while let Some(owner) = st.owner {
             if owner == me && st.recursive {
@@ -3992,7 +3992,7 @@ mod darwin_pthread {
     pub unsafe extern "C" fn mutex_trylock(mtx: *mut c_void) -> c_int {
         if mtx.is_null() { return LINUX_EINVAL; }
         let entry = get_or_init_mutex(mtx);
-        let me = std::thread::current().id();
+        let me = pear_libobjc::thread_token();
         let mut st = entry.0.lock().unwrap();
         match st.owner {
             None => {
@@ -4010,7 +4010,7 @@ mod darwin_pthread {
     pub unsafe extern "C" fn mutex_unlock(mtx: *mut c_void) -> c_int {
         if mtx.is_null() { return LINUX_EINVAL; }
         let entry = get_or_init_mutex(mtx);
-        let me = std::thread::current().id();
+        let me = pear_libobjc::thread_token();
         let mut st = entry.0.lock().unwrap();
         if st.owner == Some(me) {
             if st.depth > 1 {
@@ -4055,7 +4055,7 @@ mod darwin_pthread {
         if cond.is_null() || mtx.is_null() { return LINUX_EINVAL; }
         let c = get_or_init_cond(cond);
         let m = get_or_init_mutex(mtx);
-        let me = std::thread::current().id();
+        let me = pear_libobjc::thread_token();
 
         let mut cg = c.0.lock().unwrap();
         let start_seq = *cg;
@@ -4147,6 +4147,9 @@ mod darwin_pthread {
         fn real_attr_setdetachstate(attr: *mut c_void, state: c_int) -> c_int;
         #[link_name = "pthread_attr_destroy"]
         fn real_attr_destroy(attr: *mut c_void) -> c_int;
+        #[cfg(target_os = "linux")]
+        #[link_name = "pthread_attr_setstack"]
+        fn real_attr_setstack(attr: *mut c_void, addr: *mut c_void, size: usize) -> c_int;
     }
 
     pub unsafe extern "C" fn thread_create(
@@ -4172,16 +4175,19 @@ mod darwin_pthread {
         };
         // Host PTHREAD_CREATE_DETACHED: 1 on Linux, 2 on Darwin.
         let host_detached: c_int = if cfg!(target_os = "macos") { 2 } else { 1 };
-        let rc = if detached {
-            let mut linux_attr = [0usize; 16];
-            real_attr_init(linux_attr.as_mut_ptr() as *mut c_void);
-            real_attr_setdetachstate(linux_attr.as_mut_ptr() as *mut c_void, host_detached);
-            let rc = real_pthread_create(thread, linux_attr.as_ptr() as *const c_void, start, arg);
-            real_attr_destroy(linux_attr.as_mut_ptr() as *mut c_void);
-            rc
-        } else {
-            real_pthread_create(thread, std::ptr::null(), start, arg)
-        };
+        let mut host_attr = [0usize; 16];
+        real_attr_init(host_attr.as_mut_ptr() as *mut c_void);
+        if detached {
+            real_attr_setdetachstate(host_attr.as_mut_ptr() as *mut c_void, host_detached);
+        }
+        // Guest thread stacks live in the low guest arena, like iOS stacks
+        // (glibc would place them near 2^48).
+        #[cfg(target_os = "linux")]
+        if let Some((base, size)) = crate::darwin_libc::mach_linux::arena::thread_stack() {
+            real_attr_setstack(host_attr.as_mut_ptr() as *mut c_void, base, size);
+        }
+        let rc = real_pthread_create(thread, host_attr.as_ptr() as *const c_void, start, arg);
+        real_attr_destroy(host_attr.as_mut_ptr() as *mut c_void);
         #[cfg(target_os = "linux")]
         if rc != 0 {
             drop(Box::from_raw(arg as *mut crate::darwin_libc::mach_linux::Start));
@@ -5418,7 +5424,7 @@ mod apple_libcxx {
 
     #[derive(Default)]
     struct RecLockState {
-        owner: Option<std::thread::ThreadId>,
+        owner: Option<usize>,
         depth: usize,
     }
 
@@ -5449,7 +5455,7 @@ mod apple_libcxx {
     pub extern "C" fn rmutex_lock(this: *mut c_void) {
         if this.is_null() { return; }
         let (mtx, cv) = get_rec_lock(this as usize);
-        let me = std::thread::current().id();
+        let me = pear_libobjc::thread_token();
         let mut st = mtx.lock().unwrap();
         while let Some(owner) = st.owner {
             if owner == me {
@@ -5464,7 +5470,7 @@ mod apple_libcxx {
     pub extern "C" fn rmutex_unlock(this: *mut c_void) {
         if this.is_null() { return; }
         let (mtx, cv) = get_rec_lock(this as usize);
-        let me = std::thread::current().id();
+        let me = pear_libobjc::thread_token();
         let mut st = mtx.lock().unwrap();
         if st.owner == Some(me) {
             if st.depth > 1 {
@@ -6243,7 +6249,36 @@ pub fn init() {
     }
 }
 
+/// Reports an unrecoverable C++ library error raised by a pear-provided
+/// libc++ entry point (pear cannot throw host C++ exceptions into guests).
+pub(crate) fn cxx_throw_abort(what: &str) -> ! {
+    eprintln!("[PearRuntime][libc++] {what}");
+    guest_abort()
+}
+
+/// Resolves a symbol in the host's own libc++ (Linux fallbacks).
+#[cfg(target_os = "linux")]
+pub(crate) fn host_libcxx_symbol(sym: &str) -> Option<usize> {
+    let cname = std::ffi::CString::new(sym.strip_prefix('_')?).ok()?;
+    for lib in [c"libc++.so.1", c"libc++abi.so.1"] {
+        let h = unsafe { dlopen(lib.as_ptr(), 1) };
+        if !h.is_null() {
+            let p = unsafe { dlsym(h, cname.as_ptr()) };
+            if !p.is_null() {
+                return Some(p as usize);
+            }
+        }
+    }
+    None
+}
+
 fn libcxx_symbol(symbol: &str) -> Option<usize> {
+    // Linux libc++ uses the standard string layout; Apple's arm64 ABI uses the
+    // alternate one, so string-carrying entry points are provided in Rust.
+    #[cfg(target_os = "linux")]
+    if let Some(p) = libcxx_abi::symbol(symbol) {
+        return Some(p);
+    }
     match symbol {
         "__Znwm" | "__Znam" => Some(cxx_new as *const () as usize),
         "__ZnwmSt11align_val_t" => Some(cxx_new_aligned as *const () as usize),

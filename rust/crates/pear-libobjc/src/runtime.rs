@@ -184,7 +184,7 @@ pub struct Class {
     /// Cached custom retain/release/autorelease check (0=unknown, 1=default, 2=custom).
     custom_rr: AtomicU8,
     init: AtomicU8,
-    init_thread: Mutex<Option<std::thread::ThreadId>>,
+    init_thread: Mutex<Option<usize>>,
 }
 
 impl Class {
@@ -568,7 +568,7 @@ pub unsafe fn ensure_initialized(cls: *const ClassT) {
     if info.init.load(Ordering::Acquire) == INIT_DONE {
         return;
     }
-    let me = std::thread::current().id();
+    let me = crate::thread_token();
     if info.init.load(Ordering::Acquire) == INIT_RUNNING && *info.init_thread.lock().unwrap() == Some(me) {
         return;
     }

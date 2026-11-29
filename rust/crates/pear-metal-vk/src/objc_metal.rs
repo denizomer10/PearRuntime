@@ -976,6 +976,38 @@ fn f16_to_f32(bits: u16) -> f32 {
     }
 }
 
+/// Block-compressed `MTLPixelFormat`s other than ASTC: (block w, block h,
+/// bytes per block). Used to size the caller's buffer exactly.
+fn compressed_block_info(pixel_format: usize) -> Option<(usize, usize, usize)> {
+    Some(match pixel_format {
+        160 | 161 | 164 | 165 => (8, 4, 8),        // PVRTC 2bpp
+        162 | 163 | 166 | 167 => (4, 4, 8),        // PVRTC 4bpp
+        170 | 172 | 180 | 181 | 182 | 183 => (4, 4, 8), // EAC R11, ETC2 RGB8(A1)
+        174 | 176 | 178 | 179 => (4, 4, 16),       // EAC RG11, EAC RGBA8
+        130 | 131 | 140 | 141 => (4, 4, 8),        // BC1, BC4
+        132..=135 | 142 | 143 | 150..=153 => (4, 4, 16), // BC2/3/5/6H/7
+        _ => return None,
+    })
+}
+
+/// Bytes the caller must provide for `region`: full `bytes_per_row` strides
+/// except the last row, which only needs its own pixels/blocks.
+fn replace_region_src_len(pixel_format: usize, width: usize, height: usize, bytes_per_row: usize) -> usize {
+    let (cols, rows, unit) = if let Some((bw, bh)) = crate::astc::astc_block_dims(pixel_format) {
+        (width.div_ceil(bw), height.div_ceil(bh), 16)
+    } else if let Some((bw, bh, bytes)) = compressed_block_info(pixel_format) {
+        (width.div_ceil(bw), height.div_ceil(bh), bytes)
+    } else {
+        (width, height, tex_src_bpp(pixel_format))
+    };
+    if rows == 0 || cols == 0 {
+        return 0;
+    }
+    let row = cols * unit;
+    let stride = bytes_per_row.max(row);
+    (rows - 1).saturating_mul(stride).saturating_add(row)
+}
+
 fn tex_src_bpp(pixel_format: usize) -> usize {
     match pixel_format {
         1 | 10 | 11 | 12 => 1,
@@ -1031,6 +1063,13 @@ fn upload_texture_region_bytes(tex_id: usize, region: MTLRegion, src: &[u8], byt
         return;
     }
 
+    if compressed_block_info(pf).is_some() {
+        // No CPU decoder for this block format yet: keep the texture as is
+        // rather than reinterpreting compressed blocks as pixels.
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| eprintln!("[PearRuntime][metal] skipping upload of block-compressed format {pf}"));
+        return;
+    }
     let bpp = tex_src_bpp(pf);
     let src_row_stride = if bytes_per_row >= region.size.width * bpp {
         bytes_per_row
@@ -1097,20 +1136,7 @@ extern "C" fn tex_replace_region(
         .get(&(this as usize))
         .map(|t| t.pixel_format)
         .unwrap_or(0);
-    let src_len = if let Some((bw, bh)) = crate::astc::astc_block_dims(pf) {
-        let bx = region.size.width.div_ceil(bw);
-        let by = region.size.height.div_ceil(bh);
-        let bpr = if bytes_per_row >= bx * 16 { bytes_per_row } else { bx * 16 };
-        by.saturating_mul(bpr)
-    } else {
-        let bpp = tex_src_bpp(pf);
-        let bpr = if bytes_per_row >= region.size.width * bpp {
-            bytes_per_row
-        } else {
-            region.size.width * bpp
-        };
-        region.size.height.saturating_mul(bpr)
-    };
+    let src_len = replace_region_src_len(pf, region.size.width, region.size.height, bytes_per_row);
     if src_len == 0 {
         return;
     }
@@ -4049,4 +4075,22 @@ pub fn register_classes() {
 
 pub fn init() {
     register_classes();
+}
+
+#[cfg(test)]
+mod replace_region_tests {
+    use super::*;
+
+    #[test]
+    fn source_length_matches_format_and_omits_last_row_padding() {
+        // RGBA8, 4x2, padded rows of 32 bytes: 32 + 16.
+        assert_eq!(replace_region_src_len(70, 4, 2, 32), 48);
+        // ETC2 RGB8 64x64: 16x16 blocks of 8 bytes.
+        assert_eq!(replace_region_src_len(180, 64, 64, 128), 16 * 128);
+        // BC7 10x5 -> 3x2 blocks of 16 bytes.
+        assert_eq!(replace_region_src_len(152, 10, 5, 0), 48 + 48);
+        // PVRTC 2bpp 16x8 -> 2x2 blocks of 8 bytes.
+        assert_eq!(replace_region_src_len(160, 16, 8, 0), 16 + 16);
+        assert_eq!(replace_region_src_len(70, 0, 5, 0), 0);
+    }
 }

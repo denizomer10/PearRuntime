@@ -12,7 +12,7 @@ use crate::runtime::{self, sel};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::thread::ThreadId;
+type ThreadId = usize;
 
 extern "C" {
     fn memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void;
@@ -173,7 +173,7 @@ impl RecLock {
         }
     }
     fn lock(&self) {
-        let me = std::thread::current().id();
+        let me = crate::thread_token();
         let mut g = self.st.lock().unwrap();
         loop {
             match g.owner {
@@ -192,7 +192,7 @@ impl RecLock {
         }
     }
     fn unlock(&self) {
-        let me = std::thread::current().id();
+        let me = crate::thread_token();
         let mut g = self.st.lock().unwrap();
         if let Some((t, ref mut n)) = g.owner {
             if t == me {

@@ -52,8 +52,9 @@ Start here for active engineering work. Architecture & historical context live i
 
 ## 3a. Phase 5.22 — Linux ARM64 Bring-up (2026-11-29)
 
-- `GenshinImpact.app` on Linux ARM64: **0 missing symbols**, boots to `Initializing Metal device caps` → Unity engine → `GameManager Awake`, 451 presented frames, `1280×720` PPM dump (logo scene). Open issue: first-launch `.blk` header decode diverges on Linux (`asr_009`), blocking `Home LoadScene` — see the roadmap's Phase 5.22 notes.
-- Tests: macOS **88/88**, Linux **104/104** (same 12-crate command).
+- `GenshinImpact.app` on Linux ARM64: **0 missing symbols**; boots through Metal + Unity → `Home LoadScene` → `LoginMainPageContext InitServerDispatch` → `query_region_list` request, rendering the Genshin Impact title logo. The 1 GB verification box then hits its cgroup OOM limit.
+- Phase 5.23: Apple's arm64 libc++ uses the **alternate `std::string` layout**; string-carrying libc++ imports are implemented in `libcxx_abi.rs` on Linux (the `.blk` key divergence came from a host-libc++ `wstring::assign`).
+- Tests: macOS **91/91**, Linux **107/107** (same 12-crate command).
 - New modules: `darwin_abi_tables.rs` (generated), `darwin_libc.rs`, `darwin_linux.rs`, `commoncrypto.rs` in `pear-runtime`.
 
 ### Linux verification container
@@ -76,6 +77,8 @@ container exec pear-linux-box bash -c 'cd /work && PEAR_HEADLESS=1 PEAR_HEADLESS
 | `PEAR_CALL_TRACE=<path substring>` | After the guest opens a matching file, log the next 4000 libSystem calls with x0–x3 (both hosts; diff the logs) |
 | `PEAR_IO_TRACE=1` | Linux: log `open`/`fcntl`/file `mmap`/`read`/`pread`/`lseek` |
 | `PEAR_GUEST_CRASH_HANDLERS=0` | Linux: keep pear's crash report (pc/lr/regs/fp chain with image offsets) for SIGSEGV/SIGBUS instead of the guest's crash reporter |
+| `PEAR_CALL_TRACE=* PEAR_CALL_TRACE_ONLY=a,b [PEAR_CALL_TRACE_SIZE=lo-hi]` | Trace only the named libSystem functions from process start, with caller image offsets |
+| `PEAR_DEBUG_DUMP=<vmaddr> [PEAR_ALLOC_SITES=1]` | Dump the 256 bytes behind a main-image global pointer once it is set, plus the guest stacks that malloc'ed that block |
 | `PEAR_SYSCTL_TRACE=1`, `PEAR_DL_TRACE=1`, `PEAR_OBJC_TRACE_NULL_IMP=1` | Log unhandled `sysctlbyname` names, unresolved Darwin `dlsym` pseudo-handle lookups, NULL IMPs installed at runtime |
 
 ## 4. Exact Build, Test & Probe Commands
@@ -132,5 +135,5 @@ python3 tools/host-abi-census.py build/host --compare <prev.json>
 - **47-bit User VA Space (`objc4` compatibility):** Linux `aarch64` maps near `2^48`, whereas Apple Objective-C class-pointer bitmasks strip bits `>= 47`. [`pear-dyld`](../rust/crates/pear-dyld) intentionally maps images below `2^47`; preserve this invariant.
 - **No `sdiv` Inside Pixel Loops:** In [`pear-metal-vk/src/objc_metal.rs`](../rust/crates/pear-metal-vk/src/objc_metal.rs), monomorphized `#[inline(never)] rasterize_textured_span<POT, BLEND, MODULATE>` functions avoid LLVM emitting hardware `sdiv` instructions per pixel; inspect generated ARM64 (`otool -tV`) if modifying the rasterizer inner loop.
 - **Lock Ordering Around `pear-foundation` Store:** Never allocate NSObjects (`nsstring_from_rust`, `alloc_with_backing`) while holding `store().lock()`; snapshot keys/values and drop the store mutex first (`Phase 5.19`).
-- **Darwin ABI on Linux (Phase 5.22):** Darwin arm64 passes *all* variadic arguments on the stack — every variadic import needs a trampoline (`ldr x2, [sp]` / `mov xN, sp`). Guest allocations must stay in iOS-sized address space (guest `mmap` → low arena). Darwin `MADV_DONTNEED` keeps contents; Linux's discards them. `malloc_size` follows Darwin size classes. `___chkstk_darwin` takes the size in **x9** and may only clobber x16/x17. Regenerate constant tables with `tools/darwin-linux-abi/gen.py` (probe compiled on both hosts) instead of hand-typing values.
+- **Darwin ABI on Linux (Phase 5.22):** Darwin arm64 passes *all* variadic arguments on the stack — every variadic import needs a trampoline (`ldr x2, [sp]` / `mov xN, sp`). Guest allocations must stay in iOS-sized address space (guest `mmap` → low arena). Darwin `MADV_DONTNEED` keeps contents; Linux's discards them. `malloc_size` follows Darwin size classes. Apple arm64 libc++ uses the alternate `std::string` layout: never let a string-carrying libc++ import resolve to a host libc++ with the standard layout. Never call `std::thread::current()` from guest-reachable code (guest pthread key destructors run after Rust TLS teardown); use `pear_libobjc::thread_token()`. `___chkstk_darwin` takes the size in **x9** and may only clobber x16/x17. Regenerate constant tables with `tools/darwin-linux-abi/gen.py` (probe compiled on both hosts) instead of hand-typing values.
 - **Zsh `multios` Pitfall:** `cmd 2>&1 >/dev/null | grep ...` pipes stdout too under zsh; redirect explicitly to a log file when capturing traces.

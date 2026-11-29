@@ -344,6 +344,32 @@ fn main() {
             let main_img = set.main_image();
             if let Some(entry) = main_img.symbol("_main").or_else(|| main_img.entry()) {
                 eprintln!("[pearruntime] entering guest _main at {:#x}...", entry as usize);
+                // PEAR_DEBUG_DUMP=<unslid main-image vmaddr, hex>: once the pointer stored there
+                // becomes non-NULL, dump the 256 bytes it points to (and, with PEAR_ALLOC_SITES=1,
+                // the guest call stacks that malloc'ed that block).
+                if let Ok(v) = env::var("PEAR_DEBUG_DUMP") {
+                    let vm = u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or(0);
+                    let slot = (vm as i64 + main_img.slide() as i64) as usize;
+                    std::thread::spawn(move || loop {
+                        let p = unsafe { std::ptr::read_volatile(slot as *const usize) };
+                        if p != 0 {
+                            let snap = |tag: &str| {
+                                let b = unsafe { std::slice::from_raw_parts(p as *const u8, 256) };
+                                let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+                                eprintln!("[pearruntime] DEBUG_DUMP {tag} {p:#x} {h}");
+                            };
+                            snap("t0");
+                            for (seq, frames) in pear_runtime::darwin_libc::calltrace::alloc_history(p as u64) {
+                                let fs: Vec<String> = frames.iter().map(|f| pear_runtime::describe_guest_addr(*f as usize)).collect();
+                                eprintln!("[pearruntime] DEBUG_DUMP alloc-site #{seq} {}", fs.join(" <- "));
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(200));
+                            snap("t1");
+                            break;
+                        }
+                        std::hint::spin_loop();
+                    });
+                }
                 let main_fn: extern "C" fn(i32, *const *const std::os::raw::c_char) -> i32 =
                     unsafe { std::mem::transmute(entry) };
                 let arg0 = std::ffi::CString::new(exe_path.to_string_lossy().as_bytes())
