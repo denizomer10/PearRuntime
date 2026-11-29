@@ -17,6 +17,7 @@ pub mod unwind;
 mod darwin_abi_tables;
 pub mod commoncrypto;
 mod libcxx_abi;
+pub mod rsa;
 pub mod darwin_libc;
 #[cfg(target_os = "linux")]
 pub mod darwin_linux;

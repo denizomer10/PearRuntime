@@ -88,7 +88,7 @@ Ek envanter verileri:
   - `PEAR_NET_TRACE=1` telemetrisi ve gerçek `NSURLConnection` HTTPS akışı ile `https://dispatchosglobal.yuanshen.com/query_region_list` sunucusundan `status=200`, `3020` bayt yanıt alınıp `NetworkManager OnConnectGlobalDispatch` aşamasına geçildi.
   - `NSDictionary keyEnumerator` içindeki `store()` kilitlenmesinin giderilmesiyle (`Phase 5.19`) açılış akışı ilerledi ve ilk `1280×720` oyun içi UI penceresi çizildi (`Network error / Failed to connect to the server 4204 / Confirm` diyalog ekranı).
 - **Sıradaki Adımlar (Faz 5.20+; Linux durumu için Faz 5.22'ye bakın):**
-  1. `OnConnectGlobalDispatch` sonrası ortaya çıkan `4204` bağlantı/çözümleme hatasının kaynağını ([`security.rs`](../rust/crates/pear-runtime/src/security.rs) içindeki `sec_key_copy_passthrough` RSA `SecKey` düzeneği veya takip eden `query_cur_region` / TLS / başlık akışı) gidermek.
+  1. ~~`4204` kaynağı~~ → Faz 5.24: sunucu `retcode = -1` döndürüyor (istemci sürümü reddediliyor); emülasyon tarafında yapılacak bir şey yok.
   2. `sample` profilinde öne çıkan `rasterize_textured_span` sıcak noktası için `1:1` opak tarama-satırı `memcpy` hızlı yolunu eklemek ve donanım Vulkan / Mesa Lavapipe shader yürütmesini tam sahne çizimine taşımak.
   3. Tam doğrulamayı Linux ARM64 Vulkan penceresinde uçtan uca tekrarlamak.
 
@@ -109,6 +109,13 @@ Diğer Linux düzeltmeleri: guest `mmap`/`vm_allocate` istekleri iOS adres model
 **Ölçülen sonuç (Linux ARM64, Debian 12 kabı, 4 vCPU / 1 GB):** `--list-missing-summary` → **0 eksik sembol**; headless açılış: imajlar → initializer'lar → `UIApplicationMain` → `SceneDelegate` → `Initializing Metal device caps` → Unity 2017.4 motoru → `GameManager Awake`, 451 kare sunum ve 1280×720 kare dökümü (Faz 5.23 ile başlık ekranına kadar). Testler: macOS **91/91**, Linux **107/107**.
 
 **Faz 5.23 — Apple libc++ string ABI (Tamamlandı):** Linux'taki ilk açılış `.blk` çözme hatasının kökü, Apple arm64 libc++'ın *alternatif* `std::string` düzeni (`{data, size, cap|1<<63}`; kısa dizenin boyutu 23. baytta) ile Linux libc++'ın standart düzeni arasındaki farktı. Guest erişimcileri satır içi okurken satır dışı fonksiyonlar (`basic_string<wchar_t>::assign` vb.) konak libc++'ından geliyordu. Bu yüzden şifre modülünün imzalayan kimliği kontrolü (`wmemchr`/`wmemcmp` ile "miHoYo Co.,Ltd.") yanlış sonuç veriyor ve 32 baytlık anahtar farklı türüyordu. Dize taşıyan 15 libc++ girişi [`libcxx_abi.rs`](../rust/crates/pear-runtime/src/libcxx_abi.rs) içinde Apple düzeniyle yeniden yazıldı. Ek düzeltmeler: sıkıştırılmış doku formatlarında kaynak boyutu tam hesaplanıyor (PVRTC/ETC2/EAC/BC tampon sonunu aşmıyor; CPU çözücüsü olmayan formatlar atlanıyor); kilit sahipliği `pthread_self` ile tutuluyor (guest pthread anahtar yıkıcıları Rust TLS'inden sonra çalışıyor); guest thread yığınları düşük arenada. Linux sonucu: `Home LoadScene` → `LoginMainPageContext InitServerDispatch` → `query_region_list` isteği; kare dökümünde Genshin Impact başlık logosu. 1 GB'lık doğrulama kabında süreç bu noktada cgroup OOM ile sonlanıyor; daha fazla belleği olan bir Linux makinesi gerekiyor.
+
+
+### Faz 5.24 — Linux eşitliği ve 4204 tanısı (**Tamamlandı**)
+- 4 GB belleğe sahip bir Linux ARM64 kabında (`pear-linux-4g`) Genshin, macOS ile aynı noktaya ulaşıyor: `query_region_list` HTTPS **200 OK (3020 B)** → `NetworkManager OnConnectGlobalDispatch` → oyun içi "Network error / 4204 / Confirm" diyaloğu; 300 sn boyunca çökme yok.
+- **4204 bir emülasyon hatası değil.** `PEAR_NET_DUMP_DIR` ile alınan yanıt (base64 protobuf `QueryRegionListHttpRsp`) `retcode = -1` içeriyor ve bölge listesi boş; sunucu `version=OSRELiOS7.2.0` istemcisini reddediyor. Dispatch sırasında hiç `SecKey` çağrısı yapılmıyor; RSA çözümü il2cpp tarafında yapılıyor.
+- `SecKey` artık gerçek RSA kullanıyor ([`rsa.rs`](../rust/crates/pear-runtime/src/rsa.rs)): Montgomery üs alma, PKCS#1/SPKI/PKCS#8 DER, PKCS#1 v1.5 ve OAEP şifreleme/çözme, PKCS#1 v1.5 imza/doğrulama. Önceden `SecKeyDecrypt` veriyi kopyalıyor, imza doğrulamaları her zaman başarılı dönüyordu.
+- Sıradaki adım: yeni bir istemci sürümüyle (veya güncel bir IPA ile) dispatch'in `retcode = 0` döndüğü durumu doğrulamak; ardından `query_cur_region` ve giriş akışı.
 
 ---
 

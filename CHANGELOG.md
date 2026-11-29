@@ -12,6 +12,11 @@
   classes). Genshin Impact reports 0 missing symbols on Linux and boots to the
   Unity engine with Metal rendering. `--list-host-passthrough`,
   `PEAR_CALL_TRACE` and related knobs help find the remaining differences.
+- Security: `SecKey` performs real RSA (PKCS#1/SPKI/PKCS#8 keys, PKCS#1 v1.5
+  and OAEP encryption, PKCS#1 v1.5 signatures) instead of copying data and
+  accepting every signature. Genshin's 4204 after dispatch is the server
+  returning `retcode = -1` for client 7.2.0, not a runtime fault
+  (`PEAR_NET_DUMP_DIR`, `PEAR_SEC_TRACE`).
 - Linux: string-carrying libc++ entry points use Apple's alternate
   `std::string` layout (`libcxx_abi.rs`); Genshin Impact now reaches its
   title screen and dispatch request on Linux. Texture uploads size

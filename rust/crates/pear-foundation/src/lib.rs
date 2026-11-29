@@ -239,6 +239,11 @@ pub fn nsstring_from_rust(s: &str) -> Id {
     unsafe { alloc_with_backing(NSSTRING_CLASS.ptr(), Backing::Str(s.to_string())) }
 }
 
+/// A retained `NSNumber` holding an integer.
+pub fn nsnumber_from_i64(v: i64) -> Id {
+    unsafe { alloc_with_backing(NSNUMBER_CLASS.ptr(), Backing::NumI64(v)) }
+}
+
 pub fn nsdata_from_bytes(bytes: &[u8]) -> Id {
     init_foundation();
     unsafe { alloc_with_backing(NSDATA_CLASS.ptr(), Backing::Bytes(bytes.to_vec())) }

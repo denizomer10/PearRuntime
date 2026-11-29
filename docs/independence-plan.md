@@ -92,6 +92,7 @@ Running native `arm64` iOS binaries on non-Darwin OSes (Linux ARM64) requires br
 - **Phase 4:** Portable `Security`, `CoreGraphics`, `CFNetwork`, `Accelerate`, `Audio`, `CoreMotion`, `GameController`, `UIKit` bridges → **`0` missing symbols on `GenshinImpact.app` (`--list-missing-summary`)** → **Done**.
 - **Phase 5.1–5.19:** Soft/strict selector infrastructure, real `libdispatch` sync primitives, `SceneDelegate` lifecycle, live `RwLock` texture view aliasing, ARC `newTextureViewWithPixelFormat:` ownership fix, division-free monomorphized scanline rasterizer, real curl-backed `NSURLSession` / `NSURLConnection` HTTP/HTTPS stack + `PEAR_NET_TRACE=1`, and `NSDictionary keyEnumerator` deadlock fix → **Done**.
 - **Phase 5.22:** Linux libSystem portability layer (`darwin_libc.rs`, `darwin_linux.rs`, `commoncrypto.rs`, generated `darwin_abi_tables.rs`): Genshin Impact has **0 missing symbols on Linux ARM64** and boots to the title screen and dispatch request (Phase 5.23: Apple alternate `std::string` layout in `libcxx_abi.rs`) → **Done**.
+- **Phase 5.24:** Linux reaches macOS parity (dispatch 200 OK → 4204 dialog); 4204 diagnosed as server `retcode = -1` for client 7.2.0; real RSA `SecKey` → **Done**.
 - **Phase 5.20+ (Next):** Resolve post-dispatch `4204` / `SecKey` RSA payload decryption (`pear-runtime/src/security.rs`), accelerate 1:1 opaque blit scanlines in `pear-metal-vk`, and complete Linux ARM64 Vulkan window execution.
 
 ---
@@ -100,7 +101,7 @@ Running native `arm64` iOS binaries on non-Darwin OSes (Linux ARM64) requires br
 
 | Check | Command / Tool | Latest Verified Result |
 | --- | --- | --- |
-| Portable 12-crate pure-Rust suite | `cargo test --manifest-path rust/Cargo.toml -p pear-image -p pear-dyld -p pear-libobjc -p pear-foundation -p pear-graphics -p pear-metal-vk -p pear-swift-rt -p pear-host -p pear-host-linux -p pear-runtime -p pear-core -p pear-macho --lib --bins --tests` | **91 / 91** on macOS, **107 / 107** on Linux ARM64 (2026-11-29) |
+| Portable 12-crate pure-Rust suite | `cargo test --manifest-path rust/Cargo.toml -p pear-image -p pear-dyld -p pear-libobjc -p pear-foundation -p pear-graphics -p pear-metal-vk -p pear-swift-rt -p pear-host -p pear-host-linux -p pear-runtime -p pear-core -p pear-macho --lib --bins --tests` | **95 / 95** on macOS, **111 / 111** on Linux ARM64 (2026-11-29) |
 | Standalone CLI build | `cargo build --manifest-path rust/Cargo.toml --release -p pear-runtime --bin pearruntime` | **Builds cleanly** |
 | Missing symbol & class audit | `pearruntime GenshinImpact.app --list-missing-summary` | `images=3`, `classes=1472`, `unrealized=0`, `categories=34`, `selectors=12556`, **`missing symbols (0)`** |
 | End-to-end headless & network probe | `PEAR_NET_TRACE=1 PEAR_HEADLESS=1 PEAR_HEADLESS_FRAMES=450 PEAR_DUMP_FRAME=out.ppm pearruntime GenshinImpact.app` | Boots Unity `il2cpp`, completes `query_region_list` HTTPS `200 OK` (`3020 B`) → `OnConnectGlobalDispatch`, dumps `1280×720` PPM UI (`1,254` distinct colors) |

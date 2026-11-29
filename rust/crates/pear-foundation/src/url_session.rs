@@ -1742,6 +1742,7 @@ fn url_conn_worker(conn_ptr: usize, st_arc: Arc<Mutex<UrlConnState>>) {
                         url
                     );
                 }
+                dump_body(&url, &bytes);
                 let u_for_resp = if url_obj != 0 {
                     url_obj as Id
                 } else {
@@ -1969,4 +1970,23 @@ pub fn url_conn_send_async(req: Id, _queue: Id, cb: *const c_void) {
             release(parts.url_obj as Id);
         }
     });
+}
+
+/// `PEAR_NET_DUMP_DIR=<dir>`: save every response body (debugging aid).
+fn dump_body(url: &str, bytes: &[u8]) {
+    let Ok(dir) = std::env::var("PEAR_NET_DUMP_DIR") else { return };
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name: String = url
+        .split('?')
+        .next()
+        .unwrap_or(url)
+        .rsplit('/')
+        .next()
+        .unwrap_or("body")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(format!("{dir}/{n:03}-{name}.bin"), bytes);
 }

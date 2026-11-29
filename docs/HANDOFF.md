@@ -81,6 +81,13 @@ container exec pear-linux-box bash -c 'cd /work && PEAR_HEADLESS=1 PEAR_HEADLESS
 | `PEAR_DEBUG_DUMP=<vmaddr> [PEAR_ALLOC_SITES=1]` | Dump the 256 bytes behind a main-image global pointer once it is set, plus the guest stacks that malloc'ed that block |
 | `PEAR_SYSCTL_TRACE=1`, `PEAR_DL_TRACE=1`, `PEAR_OBJC_TRACE_NULL_IMP=1` | Log unhandled `sysctlbyname` names, unresolved Darwin `dlsym` pseudo-handle lookups, NULL IMPs installed at runtime |
 
+### Phase 5.24 — Linux parity & the 4204 diagnosis
+
+- With 4 GB (`pear-linux-4g`, created from the local `rust:1-bookworm` image; run the binary built in `pear-linux-box` with `LD_LIBRARY_PATH=/work/build/linux-rt/lib` for its libc++), Linux reaches the same `OnConnectGlobalDispatch` + 4204 dialog as macOS.
+- **4204 is server-side:** the `query_region_list` body (`PEAR_NET_DUMP_DIR`) is a `QueryRegionListHttpRsp` with `retcode = -1` and no regions — the server rejects `OSRELiOS7.2.0`. No `SecKey` call happens during dispatch.
+- `SecKey*` now does real RSA (`rsa.rs`); `PEAR_SEC_TRACE=1` logs key creation, crypt and verify calls.
+- Tests: macOS **95/95**, Linux **111/111** (run the Linux suite in `pear-linux-box`, which has `libobjc` for `pear-core`).
+
 ## 4. Exact Build, Test & Probe Commands
 
 ### Run the 12-Crate Pure-Rust Test Suite
@@ -120,7 +127,7 @@ python3 tools/host-abi-census.py build/host --compare <prev.json>
 
 ## 5. Next Priorities (Phase 5.20+)
 
-1. **Unblock Post-Dispatch Error `4204` (`OnConnectGlobalDispatch` → `query_cur_region`):**
+1. **~~Unblock 4204~~ — resolved as server-side (`retcode = -1` for client 7.2.0, Phase 5.24); next: verify with a current client build, then `query_cur_region` / login:**
    - Inspect why Genshin Impact displays `4204` right after `query_region_list` succeeds (`200 OK`, `3020 B`).
    - Top suspect: [`rust/crates/pear-runtime/src/security.rs`](../rust/crates/pear-runtime/src/security.rs) (`sec_key_copy_passthrough` currently copies bytes verbatim instead of performing real RSA decrypt/encrypt via `SecKeyRawDecrypt` / `SecKeyCreateDecryptedData`), or subsequent HTTPS/JSON dispatch handling after `query_region_list`.
 2. **Accelerate Software Rasterization & Advance Hardware Vulkan Rendering (`pear-metal-vk`):**
