@@ -313,6 +313,11 @@ fn main() {
                     for (sym, ok) in &pt {
                         println!("  {} {sym}", if *ok { "ok " } else { "MISSING" });
                     }
+                    let risks = pear_runtime::libcxx_abi_risks();
+                    println!("libc++ string-ABI risks ({}):", risks.len());
+                    for r in &risks {
+                        println!("  {r}");
+                    }
                 }
                 return;
             }

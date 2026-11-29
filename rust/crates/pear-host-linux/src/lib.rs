@@ -53,6 +53,66 @@ mod x11_ffi {
         pub x_pending: unsafe extern "C" fn(*mut c_void) -> c_int,
         pub x_next_event: unsafe extern "C" fn(*mut c_void, *mut u8) -> c_int,
         pub x_select_input: unsafe extern "C" fn(*mut c_void, c_ulong, i64) -> c_int,
+        pub x_default_visual: unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void,
+        pub x_default_depth: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
+        pub x_default_gc: unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void,
+        pub x_create_image: unsafe extern "C" fn(
+            *mut c_void,
+            *mut c_void,
+            u32,
+            c_int,
+            c_int,
+            *mut c_char,
+            u32,
+            u32,
+            c_int,
+            c_int,
+        ) -> *mut c_void,
+        pub x_put_image: unsafe extern "C" fn(
+            *mut c_void,
+            c_ulong,
+            *mut c_void,
+            *mut c_void,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            u32,
+            u32,
+        ) -> c_int,
+        pub x_free: unsafe extern "C" fn(*mut c_void) -> c_int,
+    }
+
+    impl X11Lib {
+        /// Blits a BGRA8 frame into `window` (24/32-bit TrueColor ZPixmap).
+        pub unsafe fn put_bgra(&self, window: c_ulong, w: u32, h: u32, bgra: &[u8]) {
+            if bgra.len() < (w as usize) * (h as usize) * 4 {
+                return;
+            }
+            let scr = (self.x_default_screen)(self.display);
+            let visual = (self.x_default_visual)(self.display, scr);
+            let depth = (self.x_default_depth)(self.display, scr) as u32;
+            let img = (self.x_create_image)(
+                self.display,
+                visual,
+                depth,
+                2, // ZPixmap
+                0,
+                bgra.as_ptr() as *mut c_char,
+                w,
+                h,
+                32,
+                (w * 4) as c_int,
+            );
+            if img.is_null() {
+                return;
+            }
+            let gc = (self.x_default_gc)(self.display, scr);
+            (self.x_put_image)(self.display, window, gc, img, 0, 0, 0, 0, w, h);
+            // The pixels belong to the caller: detach them before freeing the XImage.
+            *((img as *mut u8).add(16) as *mut *mut c_char) = std::ptr::null_mut();
+            (self.x_free)(img);
+        }
     }
 
     #[repr(C)]
@@ -131,6 +191,12 @@ mod x11_ffi {
                 x_pending: std::mem::transmute(dlsym(h, c"XPending".as_ptr())),
                 x_next_event: std::mem::transmute(dlsym(h, c"XNextEvent".as_ptr())),
                 x_select_input: std::mem::transmute(dlsym(h, c"XSelectInput".as_ptr())),
+                x_default_visual: std::mem::transmute(dlsym(h, c"XDefaultVisual".as_ptr())),
+                x_default_depth: std::mem::transmute(dlsym(h, c"XDefaultDepth".as_ptr())),
+                x_default_gc: std::mem::transmute(dlsym(h, c"XDefaultGC".as_ptr())),
+                x_create_image: std::mem::transmute(dlsym(h, c"XCreateImage".as_ptr())),
+                x_put_image: std::mem::transmute(dlsym(h, c"XPutImage".as_ptr())),
+                x_free: std::mem::transmute(dlsym(h, c"XFree".as_ptr())),
             })
         }
     }
@@ -143,6 +209,9 @@ struct LinuxState {
     pasteboards: HashMap<String, Vec<PasteboardItem>>,
     idle_disabled: bool,
     screen: Option<ScreenInfo>,
+    /// Latest CPU frame per layer, blitted by the run loop (Xlib is used
+    /// from the main thread only).
+    pending_frame: Option<(usize, u32, u32, Vec<u8>)>,
 }
 
 pub struct LinuxHost {
@@ -251,6 +320,9 @@ impl HostPlatform for LinuxHost {
                 }
             }
         }
+        if host_trace() {
+            eprintln!("[PearRuntime][host] create_window {id} frame={frame:?} x11_window={x11_window:#x}");
+        }
         let win = LinuxWindow {
             _id: id,
             _owner: owner.0 as usize,
@@ -312,6 +384,14 @@ impl HostPlatform for LinuxHost {
 
     fn display_link(&self, _target: GuestObject, _selector: GuestSelector) -> GuestObject {
         GuestObject(std::ptr::null_mut())
+    }
+
+    fn present_pixels(&self, layer: LayerRef, width: u32, height: u32, bgra: &[u8]) {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if host_trace() && N.fetch_add(1, Ordering::Relaxed) % 120 == 0 {
+            eprintln!("[PearRuntime][host] present_pixels layer={:p} {width}x{height}", layer.0);
+        }
+        self.state.lock().unwrap().pending_frame = Some((layer.0 as usize, width, height, bgra.to_vec()));
     }
 
     fn open_url(&self, url: &str) -> bool {
@@ -402,6 +482,10 @@ impl HostPlatform for LinuxHost {
         #[cfg(target_os = "linux")]
         let mut mouse_down = false;
         let mut ev_buf = [0u8; 192];
+        #[cfg(target_os = "linux")]
+        if host_trace() {
+            eprintln!("[PearRuntime][host] run loop: x11={}", x11.is_some());
+        }
         while self.running.load(Ordering::Acquire) {
             #[cfg(target_os = "linux")]
             if let Some(ref x) = x11 {
@@ -486,6 +570,23 @@ impl HostPlatform for LinuxHost {
                     }
                     (x.x_flush)(x.display);
                 }
+                let frame = {
+                    let mut g = self.state.lock().unwrap();
+                    g.pending_frame.take().and_then(|(layer, w, h, px)| {
+                        let win = g
+                            .layer_to_window
+                            .get(&layer)
+                            .and_then(|id| g.windows.get(id))
+                            .or_else(|| g.windows.values().find(|w| w.x11_window != 0))?;
+                        (win.x11_window != 0).then_some((win.x11_window, w, h, px))
+                    })
+                };
+                if let Some((xw, w, h, px)) = frame {
+                    unsafe {
+                        x.put_bgra(xw as _, w, h, &px);
+                        (x.x_flush)(x.display);
+                    }
+                }
             }
             let tick = FRAME_TICK.load(Ordering::Acquire);
             if tick != 0 {
@@ -497,6 +598,11 @@ impl HostPlatform for LinuxHost {
         }
         events().lifecycle(Lifecycle::WillTerminate);
     }
+}
+
+fn host_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("PEAR_HOST_TRACE").is_some())
 }
 
 static FRAME_TICK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

@@ -1,6 +1,7 @@
 //! Clean-room Metal Objective-C API surface registered onto `pear-libobjc`,
 //! backed by `mtlb`, `spirv`, `vk`, and real CPU buffer/texture memory.
 
+use crate::gpu;
 use crate::mtlb;
 use crate::spirv;
 use crate::vk::VkContext;
@@ -13,6 +14,7 @@ use pear_libobjc::runtime as objc_rt;
 use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock, RwLock};
 
@@ -132,8 +134,61 @@ struct TextureState {
     texture_type: usize,
     mipmap_levels: usize,
     usage: usize,
-    pixels: Arc<RwLock<Vec<u8>>>,
+    pixels: Arc<TexPixels>,
     parent_tex: usize,
+    /// Array slices (6 per cube) stored back to back in `pixels`.
+    layers: usize,
+}
+
+/// CPU backing store of a texture (shared by its views) plus a version that
+/// is bumped whenever a writer releases the lock, so GPU copies can be reused
+/// until the CPU side changes.
+pub(crate) struct TexPixels {
+    data: RwLock<Vec<u8>>,
+    version: AtomicU64,
+}
+
+pub(crate) struct TexWriteGuard<'a> {
+    guard: std::sync::RwLockWriteGuard<'a, Vec<u8>>,
+    version: &'a AtomicU64,
+}
+
+impl Drop for TexWriteGuard<'_> {
+    fn drop(&mut self) {
+        // Runs before `guard` is released, so readers that hold the read lock
+        // always see a version that matches the bytes they copy.
+        self.version.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+impl std::ops::Deref for TexWriteGuard<'_> {
+    type Target = Vec<u8>;
+    fn deref(&self) -> &Vec<u8> {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for TexWriteGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.guard
+    }
+}
+
+impl TexPixels {
+    pub(crate) fn new(bytes: Vec<u8>) -> Self {
+        Self { data: RwLock::new(bytes), version: AtomicU64::new(1) }
+    }
+    pub(crate) fn read(&self) -> std::sync::LockResult<std::sync::RwLockReadGuard<'_, Vec<u8>>> {
+        self.data.read()
+    }
+    pub(crate) fn write(&self) -> Result<TexWriteGuard<'_>, std::convert::Infallible> {
+        let guard = self.data.write().unwrap_or_else(|e| e.into_inner());
+        Ok(TexWriteGuard { guard, version: &self.version })
+    }
+    /// Version of the bytes; read it while holding the read lock.
+    pub(crate) fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
 }
 
 struct LibraryState {
@@ -145,31 +200,113 @@ struct FunctionState {
     name: String,
     stage: mtlb::ShaderStage,
     spirv: Vec<u32>,
-    vk_module: u64,
+    /// AIR bitcode of the function (empty for source/stub functions).
+    bitcode: Arc<Vec<u8>>,
 }
 
 #[derive(Clone, Default)]
-struct VertexAttrInfo {
-    buffer_idx: usize,
-    offset: usize,
-    format: usize,
+pub(crate) struct VertexAttrInfo {
+    pub buffer_idx: usize,
+    pub offset: usize,
+    pub format: usize,
+    /// Attribute index (= shader `location_index`).
+    pub index: usize,
+}
+
+/// Per colour attachment state of a render pipeline (Metal enums).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ColorBlendInfo {
+    pub pixel_format: usize,
+    pub enabled: bool,
+    pub src_rgb: usize,
+    pub dst_rgb: usize,
+    pub op_rgb: usize,
+    pub src_a: usize,
+    pub dst_a: usize,
+    pub op_a: usize,
+    pub write_mask: usize,
 }
 
 #[derive(Clone, Default)]
-struct PipelineStateInfo {
-    attrs: Vec<VertexAttrInfo>,
-    strides: HashMap<usize, usize>,
-    blend_enabled: bool,
+pub(crate) struct PipelineStateInfo {
+    pub attrs: Vec<VertexAttrInfo>,
+    pub strides: HashMap<usize, usize>,
+    /// buffer index → (step function, step rate)
+    pub steps: HashMap<usize, (usize, usize)>,
+    pub blend_enabled: bool,
+    pub vertex_fn: usize,
+    pub fragment_fn: usize,
+    pub colors: Vec<ColorBlendInfo>,
+    pub depth_format: usize,
+    pub stencil_format: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct StencilInfo {
+    pub compare: usize,
+    pub fail: usize,
+    pub depth_fail: usize,
+    pub pass: usize,
+    pub read_mask: u32,
+    pub write_mask: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct DepthStencilInfo {
+    pub depth_compare: usize,
+    pub depth_write: bool,
+    pub front: Option<StencilInfo>,
+    pub back: Option<StencilInfo>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SamplerInfo {
+    pub min: usize,
+    pub mag: usize,
+    pub mip: usize,
+    pub s: usize,
+    pub t: usize,
+    pub r: usize,
+    pub compare: usize,
+    pub max_aniso: usize,
+    pub lod_min: f32,
+    pub lod_max: f32,
+}
+
+impl Default for SamplerInfo {
+    fn default() -> Self {
+        Self { min: 0, mag: 0, mip: 0, s: 0, t: 0, r: 0, compare: 0, max_aniso: 1, lod_min: 0.0, lod_max: f32::MAX }
+    }
+}
+
+/// Attachments of a render pass descriptor (Metal values).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PassInfo {
+    /// index → (texture, load action, clear colour)
+    pub colors: Vec<(usize, usize, usize, [f64; 4])>,
+    pub depth: Option<(usize, usize, f64)>,
+    pub stencil: Option<(usize, usize, u32)>,
 }
 
 #[derive(Clone, Default)]
-struct RenderEncoderState {
-    color_tex: usize,
-    pipeline: usize,
-    viewport: Option<MTLViewport>,
-    vertex_buffers: HashMap<usize, (usize, usize)>,
-    vertex_bytes: HashMap<usize, Vec<u8>>,
-    fragment_textures: HashMap<usize, usize>,
+pub(crate) struct RenderEncoderState {
+    pub color_tex: usize,
+    pub pipeline: usize,
+    pub viewport: Option<MTLViewport>,
+    pub vertex_buffers: HashMap<usize, (usize, usize)>,
+    pub vertex_bytes: HashMap<usize, Vec<u8>>,
+    pub fragment_textures: HashMap<usize, usize>,
+    pub fragment_buffers: HashMap<usize, (usize, usize)>,
+    pub fragment_bytes: HashMap<usize, Vec<u8>>,
+    pub vertex_textures: HashMap<usize, usize>,
+    pub vertex_samplers: HashMap<usize, usize>,
+    pub fragment_samplers: HashMap<usize, usize>,
+    pub depth_stencil: usize,
+    pub stencil_ref: u32,
+    pub cull: usize,
+    pub winding: usize,
+    pub scissor: Option<[usize; 4]>,
+    pub pass: Arc<PassInfo>,
 }
 
 #[derive(Default)]
@@ -229,6 +366,94 @@ pub fn render_stats() -> (usize, usize, usize, usize, usize) {
 
 fn vk_context() -> Option<&'static VkContext> {
     VK_CTX.get_or_init(VkContext::try_create).as_ref()
+}
+
+pub(crate) fn shared_vk_context() -> Option<&'static VkContext> {
+    vk_context()
+}
+
+fn sampler_states() -> &'static Mutex<HashMap<usize, SamplerInfo>> {
+    static M: OnceLock<Mutex<HashMap<usize, SamplerInfo>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+fn depth_stencil_states() -> &'static Mutex<HashMap<usize, DepthStencilInfo>> {
+    static M: OnceLock<Mutex<HashMap<usize, DepthStencilInfo>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Snapshot of a texture's CPU backing for the GPU paths.
+#[derive(Clone)]
+pub(crate) struct TexSnap {
+    pub pixels: Arc<TexPixels>,
+    pub width: usize,
+    pub height: usize,
+    pub depth: usize,
+    pub pixel_format: usize,
+    pub texture_type: usize,
+    pub layers: usize,
+}
+
+pub(crate) fn tex_snapshot(id: usize) -> Option<TexSnap> {
+    textures().lock().unwrap().get(&id).map(|t| TexSnap {
+        pixels: Arc::clone(&t.pixels),
+        width: t.width,
+        height: t.height,
+        depth: t.depth,
+        pixel_format: t.pixel_format,
+        texture_type: t.texture_type,
+        layers: t.layers.max(1),
+    })
+}
+pub(crate) fn sampler_info(id: usize) -> Option<SamplerInfo> {
+    sampler_states().lock().unwrap().get(&id).copied()
+}
+pub(crate) fn depth_stencil_info(id: usize) -> Option<DepthStencilInfo> {
+    depth_stencil_states().lock().unwrap().get(&id).copied()
+}
+pub(crate) fn pipeline_info(id: usize) -> Option<PipelineStateInfo> {
+    pipelines().lock().unwrap().get(&id).cloned()
+}
+pub(crate) fn function_name(id: usize) -> Option<String> {
+    functions().lock().unwrap().get(&id).map(|f| f.name.clone())
+}
+pub(crate) fn function_bitcode(id: usize) -> Option<Arc<Vec<u8>>> {
+    functions().lock().unwrap().get(&id).map(|f| Arc::clone(&f.bitcode)).filter(|b| !b.is_empty())
+}
+/// Copy of `buffer[offset..offset+max]`.
+pub(crate) fn buffer_bytes(id: usize, offset: usize, max: usize) -> Option<Vec<u8>> {
+    let g = buffers().lock().unwrap();
+    let b = g.get(&id)?;
+    let start = offset.min(b.bytes.len());
+    let end = start.saturating_add(max).min(b.bytes.len());
+    Some(b.bytes[start..end].to_vec())
+}
+pub(crate) fn buffer_len(id: usize) -> Option<usize> {
+    buffers().lock().unwrap().get(&id).map(|b| b.bytes.len())
+}
+
+/// Read an integer property, distinguishing "never set" from 0.
+fn prop_usize_or(obj: Id, getter: &str, default: usize) -> usize {
+    if obj.is_null() {
+        return default;
+    }
+    props_usize()
+        .lock()
+        .unwrap()
+        .get(&(obj as usize, objc_rt::sel(getter) as usize))
+        .copied()
+        .unwrap_or(default)
+}
+fn prop_f64_or(obj: Id, getter: &str, default: f64) -> f64 {
+    if obj.is_null() {
+        return default;
+    }
+    props_f64().lock().unwrap().get(&(obj as usize, objc_rt::sel(getter) as usize)).copied().unwrap_or(default)
+}
+fn prop_id_opt(obj: Id, getter: &str) -> Option<usize> {
+    if obj.is_null() {
+        return None;
+    }
+    props_id().lock().unwrap().get(&(obj as usize, objc_rt::sel(getter) as usize)).copied().filter(|&v| v != 0)
 }
 
 fn buffers() -> &'static Mutex<HashMap<usize, BufferState>> {
@@ -447,6 +672,14 @@ extern "C" fn prop_get_f64_default_one(this: Id, cmd: Sel) -> f64 {
         .copied()
         .unwrap_or(1.0)
 }
+extern "C" fn prop_get_f64_zero(this: Id, cmd: Sel) -> f32 {
+    props_f64().lock().unwrap().get(&(this as usize, cmd as usize)).copied().unwrap_or(0.0) as f32
+}
+extern "C" fn prop_set_f32(this: Id, cmd: Sel, val: f32) {
+    if let Some(gk) = getter_sel_for_setter(cmd) {
+        props_f64().lock().unwrap().insert((this as usize, gk), val as f64);
+    }
+}
 extern "C" fn prop_set_f64(this: Id, cmd: Sel, val: f64) {
     if let Some(gk) = getter_sel_for_setter(cmd) {
         props_f64().lock().unwrap().insert((this as usize, gk), val);
@@ -568,6 +801,7 @@ extern "C" fn dev_new_buffer_nocopy(
 }
 
 extern "C" fn dev_new_texture_desc(_this: Id, _cmd: Sel, desc: Id) -> Id {
+    let array_len = prop_usize_or(desc, "arrayLength", 1).max(1);
     let (w, h, d, pf, tt, mips, usage) = if desc.is_null() {
         (1, 1, 1, 80, 2, 1, 1)
     } else {
@@ -583,7 +817,13 @@ extern "C" fn dev_new_texture_desc(_this: Id, _cmd: Sel, desc: Id) -> Id {
             )
         }
     };
-    create_texture_object(w, h, d, pf, tt, mips, usage)
+    let layers = match tt {
+        5 => 6,
+        6 => 6 * array_len,
+        1 | 3 => array_len,
+        _ => 1,
+    };
+    create_texture_object_layers(w, h, d, pf, tt, mips, usage, layers)
 }
 
 fn create_texture_object(
@@ -595,8 +835,25 @@ fn create_texture_object(
     mipmap_levels: usize,
     usage: usize,
 ) -> Id {
+    create_texture_object_layers(width, height, depth, pixel_format, texture_type, mipmap_levels, usage, 1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_texture_object_layers(
+    width: usize,
+    height: usize,
+    depth: usize,
+    pixel_format: usize,
+    texture_type: usize,
+    mipmap_levels: usize,
+    usage: usize,
+    layers: usize,
+) -> Id {
     let obj = unsafe { alloc(MTLTEXTURE_CLASS.ptr()) };
-    let byte_len = width.saturating_mul(height).saturating_mul(depth).saturating_mul(4).min(64 << 20);
+    let plane = width.saturating_mul(height).saturating_mul(depth).saturating_mul(4);
+    // Keep whole slices: drop trailing layers that do not fit the cap.
+    let layers = layers.max(1).min(((256usize << 20) / plane.max(1)).max(1));
+    let byte_len = plane.saturating_mul(layers).min(256 << 20);
     textures().lock().unwrap().insert(obj as usize, TextureState {
         width,
         height,
@@ -605,8 +862,9 @@ fn create_texture_object(
         texture_type,
         mipmap_levels,
         usage,
-        pixels: Arc::new(RwLock::new(vec![0u8; byte_len])),
+        pixels: Arc::new(TexPixels::new(vec![0u8; byte_len])),
         parent_tex: 0,
+        layers,
     });
     obj
 }
@@ -645,6 +903,10 @@ extern "C" fn dev_new_library_with_data(_this: Id, _cmd: Sel, data: Id, _err: *m
 
 extern "C" fn dev_new_library_with_source(_this: Id, _cmd: Sel, src_id: Id, _opts: Id, _err: *mut Id) -> Id {
     let src = pear_foundation::rust_str_from_nsstring(src_id).unwrap_or_default();
+    if let Ok(dir) = std::env::var("PEAR_MSL_DUMP_DIR") {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let _ = std::fs::write(format!("{dir}/lib{:03}.metal", N.fetch_add(1, Ordering::Relaxed)), &src);
+    }
     let mut map = HashMap::new();
     let mut order = Vec::new();
     for line in src.lines() {
@@ -725,6 +987,7 @@ extern "C" fn dev_new_render_pipeline(_this: Id, _cmd: Sel, desc: Id, _err: *mut
                                     buffer_idx,
                                     offset,
                                     format,
+                                    index: idx,
                                 });
                             }
                         }
@@ -739,6 +1002,9 @@ extern "C" fn dev_new_render_pipeline(_this: Id, _cmd: Sel, desc: Id, _err: *mut
                             if stride != 0 {
                                 info.strides.insert(idx, stride);
                             }
+                            let step = prop_usize_or(layout, "stepFunction", 1);
+                            let rate = prop_usize_or(layout, "stepRate", 1);
+                            info.steps.insert(idx, (step, rate));
                         }
                     }
                 }
@@ -749,7 +1015,43 @@ extern "C" fn dev_new_render_pipeline(_this: Id, _cmd: Sel, desc: Id, _err: *mut
                 if !ca0.is_null() {
                     info.blend_enabled = send0::<usize>(ca0, "isBlendingEnabled") != 0;
                 }
+                for i in 0..8usize {
+                    let ca: Id = send1(catts, "objectAtIndexedSubscript:", i);
+                    let pf = prop_usize_or(ca, "pixelFormat", 0);
+                    if pf == 0 {
+                        info.colors.push(ColorBlendInfo {
+                            pixel_format: 0,
+                            enabled: false,
+                            src_rgb: 1,
+                            dst_rgb: 0,
+                            op_rgb: 0,
+                            src_a: 1,
+                            dst_a: 0,
+                            op_a: 0,
+                            write_mask: 0xF,
+                        });
+                        continue;
+                    }
+                    info.colors.push(ColorBlendInfo {
+                        pixel_format: pf,
+                        enabled: send0::<usize>(ca, "isBlendingEnabled") != 0,
+                        src_rgb: prop_usize_or(ca, "sourceRGBBlendFactor", 1),
+                        dst_rgb: prop_usize_or(ca, "destinationRGBBlendFactor", 0),
+                        op_rgb: prop_usize_or(ca, "rgbBlendOperation", 0),
+                        src_a: prop_usize_or(ca, "sourceAlphaBlendFactor", 1),
+                        dst_a: prop_usize_or(ca, "destinationAlphaBlendFactor", 0),
+                        op_a: prop_usize_or(ca, "alphaBlendOperation", 0),
+                        write_mask: prop_usize_or(ca, "writeMask", 0xF),
+                    });
+                }
+                while info.colors.last().is_some_and(|c| c.pixel_format == 0) {
+                    info.colors.pop();
+                }
             }
+            info.vertex_fn = prop_id_opt(desc, "vertexFunction").unwrap_or(0);
+            info.fragment_fn = prop_id_opt(desc, "fragmentFunction").unwrap_or(0);
+            info.depth_format = prop_usize_or(desc, "depthAttachmentPixelFormat", 0);
+            info.stencil_format = prop_usize_or(desc, "stencilAttachmentPixelFormat", 0);
         }
     }
     let obj = unsafe { alloc(MTLRENDERPIPELINESTATE_CLASS.ptr()) };
@@ -823,11 +1125,44 @@ extern "C" fn dev_new_compute_pipeline_desc_async(
     );
     unsafe { invoke_obj_refl_err_handler(handler, cps, std::ptr::null_mut(), std::ptr::null_mut()) };
 }
-extern "C" fn dev_new_depth_stencil(_this: Id, _cmd: Sel, _desc: Id) -> Id {
-    unsafe { alloc(MTLDEPTHSTENCILSTATE_CLASS.ptr()) }
+fn stencil_info(desc: Id, getter: &str) -> Option<StencilInfo> {
+    let s = prop_id_opt(desc, getter)? as Id;
+    Some(StencilInfo {
+        compare: prop_usize_or(s, "stencilCompareFunction", 7),
+        fail: prop_usize_or(s, "stencilFailureOperation", 0),
+        depth_fail: prop_usize_or(s, "depthFailureOperation", 0),
+        pass: prop_usize_or(s, "depthStencilPassOperation", 0),
+        read_mask: prop_usize_or(s, "readMask", 0xFFFF_FFFF) as u32,
+        write_mask: prop_usize_or(s, "writeMask", 0xFFFF_FFFF) as u32,
+    })
 }
-extern "C" fn dev_new_sampler(_this: Id, _cmd: Sel, _desc: Id) -> Id {
-    unsafe { alloc(MTLSAMPLERSTATE_CLASS.ptr()) }
+extern "C" fn dev_new_depth_stencil(_this: Id, _cmd: Sel, desc: Id) -> Id {
+    let obj = unsafe { alloc(MTLDEPTHSTENCILSTATE_CLASS.ptr()) };
+    let info = DepthStencilInfo {
+        depth_compare: prop_usize_or(desc, "depthCompareFunction", 7),
+        depth_write: prop_usize_or(desc, "depthWriteEnabled", prop_usize_or(desc, "isDepthWriteEnabled", 0)) != 0,
+        front: stencil_info(desc, "frontFaceStencil"),
+        back: stencil_info(desc, "backFaceStencil"),
+    };
+    depth_stencil_states().lock().unwrap().insert(obj as usize, info);
+    obj
+}
+extern "C" fn dev_new_sampler(_this: Id, _cmd: Sel, desc: Id) -> Id {
+    let obj = unsafe { alloc(MTLSAMPLERSTATE_CLASS.ptr()) };
+    let info = SamplerInfo {
+        min: prop_usize_or(desc, "minFilter", 0),
+        mag: prop_usize_or(desc, "magFilter", 0),
+        mip: prop_usize_or(desc, "mipFilter", 0),
+        s: prop_usize_or(desc, "sAddressMode", 0),
+        t: prop_usize_or(desc, "tAddressMode", 0),
+        r: prop_usize_or(desc, "rAddressMode", 0),
+        compare: prop_usize_or(desc, "compareFunction", 0),
+        max_aniso: prop_usize_or(desc, "maxAnisotropy", 1).max(1),
+        lod_min: prop_f64_or(desc, "lodMinClamp", 0.0) as f32,
+        lod_max: prop_f64_or(desc, "lodMaxClamp", f32::MAX as f64) as f32,
+    };
+    sampler_states().lock().unwrap().insert(obj as usize, info);
+    obj
 }
 extern "C" fn dev_new_heap(_this: Id, _cmd: Sel, _desc: Id) -> Id {
     unsafe { alloc(MTLHEAP_CLASS.ptr()) }
@@ -872,6 +1207,14 @@ extern "C" fn tex_type(this: Id, _cmd: Sel) -> usize {
 extern "C" fn tex_mips(this: Id, _cmd: Sel) -> usize {
     textures().lock().unwrap().get(&(this as usize)).map(|t| t.mipmap_levels).unwrap_or(1)
 }
+extern "C" fn tex_array_length(this: Id, _cmd: Sel) -> usize {
+    textures()
+        .lock()
+        .unwrap()
+        .get(&(this as usize))
+        .map(|t| if matches!(t.texture_type, 5 | 6) { (t.layers / 6).max(1) } else { t.layers.max(1) })
+        .unwrap_or(1)
+}
 extern "C" fn tex_usage(this: Id, _cmd: Sel) -> usize {
     textures().lock().unwrap().get(&(this as usize)).map(|t| t.usage).unwrap_or(1)
 }
@@ -901,6 +1244,7 @@ fn make_texture_view(this: Id, pf: usize, tex_type: Option<usize>) -> Id {
             usage: parent.usage,
             pixels: Arc::clone(&parent.pixels),
             parent_tex: this as usize,
+            layers: parent.layers,
         }
     };
     retain(this);
@@ -1018,10 +1362,36 @@ fn tex_src_bpp(pixel_format: usize) -> usize {
     }
 }
 
+/// Upload `region` (2D or 3D) into array slice `slice` of a texture.
+fn upload_texture_slice(tex_id: usize, region: MTLRegion, src: &[u8], bytes_per_row: usize, bytes_per_image: usize, slice: usize) {
+    let dims = textures().lock().unwrap().get(&tex_id).map(|t| (t.width, t.height, t.depth.max(1), t.pixel_format));
+    let Some((tw, th, td, pf)) = dims else { return };
+    let planes = region.size.depth.max(1);
+    let plane_src = if bytes_per_image > 0 {
+        bytes_per_image
+    } else {
+        replace_region_src_len(pf, region.size.width, region.size.height, bytes_per_row)
+    };
+    for z in 0..planes {
+        let dz = region.origin.z + z;
+        if dz >= td {
+            break;
+        }
+        let base = (slice * td + dz) * tw * th * 4;
+        let Some(plane) = src.get(z * plane_src..) else { break };
+        upload_texture_region_bytes_at(tex_id, region, plane, bytes_per_row, base);
+    }
+}
+
 fn upload_texture_region_bytes(tex_id: usize, region: MTLRegion, src: &[u8], bytes_per_row: usize) {
+    upload_texture_region_bytes_at(tex_id, region, src, bytes_per_row, 0);
+}
+
+fn upload_texture_region_bytes_at(tex_id: usize, region: MTLRegion, src: &[u8], bytes_per_row: usize, base: usize) {
     if src.is_empty() || region.size.width == 0 || region.size.height == 0 {
         return;
     }
+    sync_texture_to_cpu(tex_id);
     let snap = {
         let g = textures().lock().unwrap();
         g.get(&tex_id)
@@ -1030,6 +1400,12 @@ fn upload_texture_region_bytes(tex_id: usize, region: MTLRegion, src: &[u8], byt
     let Some((tw, th, pf, pixels_arc)) = snap else { return };
     if region.origin.x >= tw || region.origin.y >= th {
         return;
+    }
+    if std::env::var("PEAR_BLIT_TRACE").is_ok() && tw >= 640 {
+        eprintln!(
+            "[PearRuntime][blit] replaceRegion tex {tex_id:#x} {tw}x{th} pf{pf} at ({},{}) size {}x{}",
+            region.origin.x, region.origin.y, region.size.width, region.size.height
+        );
     }
     let dst_row_stride = tw * 4;
     let copy_cols = region.size.width.min(tw.saturating_sub(region.origin.x));
@@ -1052,7 +1428,7 @@ fn upload_texture_region_bytes(tex_id: usize, region: MTLRegion, src: &[u8], byt
         for row in 0..copy_rows {
             let dy = region.origin.y + row;
             let s_off = row * region.size.width * 4;
-            let d_off = dy * dst_row_stride + region.origin.x * 4;
+            let d_off = base + dy * dst_row_stride + region.origin.x * 4;
             if let (Some(sr), Some(dr)) = (
                 decoded.get(s_off..s_off + copy_bytes),
                 dst_pixels.get_mut(d_off..d_off + copy_bytes),
@@ -1084,7 +1460,7 @@ fn upload_texture_region_bytes(tex_id: usize, region: MTLRegion, src: &[u8], byt
         let dy = region.origin.y + row;
         for col in 0..copy_cols {
             let s_off = row * src_row_stride + col * bpp;
-            let d_off = dy * dst_row_stride + (region.origin.x + col) * 4;
+            let d_off = base + dy * dst_row_stride + (region.origin.x + col) * 4;
             let Some(s) = src.get(s_off..s_off + bpp) else { break };
             let Some(d) = dst_pixels.get_mut(d_off..d_off + 4) else { break };
             match bpp {
@@ -1145,15 +1521,26 @@ extern "C" fn tex_replace_region(
 }
 extern "C" fn tex_replace_region_slice(
     this: Id,
-    cmd: Sel,
+    _cmd: Sel,
     region: MTLRegion,
     level: usize,
-    _slice: usize,
+    slice: usize,
     bytes: *const u8,
     bytes_per_row: usize,
-    _bytes_per_image: usize,
+    bytes_per_image: usize,
 ) {
-    tex_replace_region(this, cmd, region, level, bytes, bytes_per_row);
+    if this.is_null() || bytes.is_null() || region.size.width == 0 || region.size.height == 0 || level != 0 {
+        return;
+    }
+    let pf = textures().lock().unwrap().get(&(this as usize)).map(|t| t.pixel_format).unwrap_or(0);
+    let plane = replace_region_src_len(pf, region.size.width, region.size.height, bytes_per_row);
+    let planes = region.size.depth.max(1);
+    let len = if planes > 1 { bytes_per_image.max(plane) * (planes - 1) + plane } else { plane };
+    if len == 0 {
+        return;
+    }
+    let src = unsafe { std::slice::from_raw_parts(bytes, len) };
+    upload_texture_slice(this as usize, region, src, bytes_per_row, bytes_per_image, slice);
 }
 
 extern "C" fn tex_get_bytes(
@@ -1167,6 +1554,7 @@ extern "C" fn tex_get_bytes(
     if dst.is_null() || region.size.width == 0 || region.size.height == 0 {
         return;
     }
+    sync_texture_to_cpu(this as usize);
     let snap = {
         let g = textures().lock().unwrap();
         g.get(&(this as usize))
@@ -1212,15 +1600,12 @@ extern "C" fn lib_function_names(this: Id, _cmd: Sel) -> Id {
 fn instantiate_function(mtlb_fn: mtlb::MtlbFunction) -> Id {
     TOTAL_MTLB_FUNCTIONS.fetch_add(1, Ordering::Relaxed);
     let spirv = spirv::compile_metal_function_to_spirv(&mtlb_fn);
-    let vk_module = vk_context()
-        .and_then(|ctx| ctx.create_shader_module(&spirv))
-        .unwrap_or(0);
     let obj = unsafe { alloc(MTLFUNCTION_CLASS.ptr()) };
     functions().lock().unwrap().insert(obj as usize, FunctionState {
         name: mtlb_fn.name,
         stage: mtlb_fn.stage,
         spirv,
-        vk_module,
+        bitcode: Arc::new(mtlb_fn.bitcode),
     });
     obj
 }
@@ -1327,9 +1712,43 @@ extern "C" fn cb_render_encoder(this: Id, _cmd: Sel, pass: Id) -> Id {
                                     chunk.copy_from_slice(&px);
                                 }
                             }
+                            drop(dst_px);
+                            gpu::air_exec::discard_gpu_copy(&pixels_arc);
                         }
                     }
                 }
+            }
+        }
+    }
+    let mut pass_info = PassInfo::default();
+    if !pass.is_null() {
+        unsafe {
+            let atts: Id = send0(pass, "colorAttachments");
+            if !atts.is_null() {
+                for i in 0..8usize {
+                    let att: Id = send1(atts, "objectAtIndexedSubscript:", i);
+                    let tex = prop_id_opt(att, "texture").unwrap_or(0);
+                    let resolve = prop_id_opt(att, "resolveTexture").unwrap_or(0);
+                    let load = prop_usize_or(att, "loadAction", 0);
+                    let cc = props_color()
+                        .lock()
+                        .unwrap()
+                        .get(&(att as usize, objc_rt::sel("clearColor") as usize))
+                        .copied()
+                        .unwrap_or(MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0 });
+                    pass_info.colors.push((tex, resolve, load, [cc.red, cc.green, cc.blue, cc.alpha]));
+                }
+                while pass_info.colors.last().is_some_and(|c| c.0 == 0) {
+                    pass_info.colors.pop();
+                }
+            }
+            let d: Id = send0(pass, "depthAttachment");
+            if let Some(tex) = prop_id_opt(d, "texture") {
+                pass_info.depth = Some((tex, prop_usize_or(d, "loadAction", 0), prop_f64_or(d, "clearDepth", 1.0)));
+            }
+            let st: Id = send0(pass, "stencilAttachment");
+            if let Some(tex) = prop_id_opt(st, "texture") {
+                pass_info.stencil = Some((tex, prop_usize_or(st, "loadAction", 0), prop_usize_or(st, "clearStencil", 0) as u32));
             }
         }
     }
@@ -1339,6 +1758,7 @@ extern "C" fn cb_render_encoder(this: Id, _cmd: Sel, pass: Id) -> Id {
         enc as usize,
         RenderEncoderState {
             color_tex,
+            pass: Arc::new(pass_info),
             ..Default::default()
         },
     );
@@ -1429,6 +1849,7 @@ fn present_drawable_common(drawable: Id) {
         .copied()
         .unwrap_or(0);
 
+    sync_texture_to_cpu(tex);
     let snap = {
         let g = textures().lock().unwrap();
         g.get(&tex)
@@ -1493,21 +1914,19 @@ fn present_drawable_common(drawable: Id) {
     *last_presented_frame_slot().lock().unwrap() = Some((w, h, rgba));
 
     if layer != 0 {
-        if let Some(ctx) = vk_context() {
+        let mut shown = false;
+        if let Some(ctx) = vk_context().filter(|_| pear_host::installed()) {
             if let Some(info) = pear_host::host().surface(pear_host::LayerRef(layer as *mut c_void)) {
                 if let pear_host::NativeSurface::Xlib { display, window } = info.surface {
                     if !display.is_null() && window != 0 {
-                        let _ = ctx.present_xlib_pixels(
-                            display,
-                            window,
-                            w as u32,
-                            h as u32,
-                            &bgra,
-                            clear_rgba,
-                        );
+                        shown = ctx.present_xlib_pixels(display, window, w as u32, h as u32, &bgra, clear_rgba);
                     }
                 }
             }
+        }
+        if !shown && pear_host::installed() {
+            // No GPU swapchain: hand the CPU frame to the host window.
+            pear_host::host().present_pixels(pear_host::LayerRef(layer as *mut c_void), w as u32, h as u32, &bgra);
         }
     }
 }
@@ -2120,6 +2539,13 @@ fn rasterize_r8_span<const POT: bool, const BLEND: bool>(
 }
 
 fn rasterize_draw(enc_id: usize, ptype: usize, indices: &[u32]) {
+    gpu::air_exec::flush_encoder(enc_id);
+    if let Some(st) = render_encoders().lock().unwrap().get(&enc_id).cloned() {
+        sync_texture_to_cpu(st.color_tex);
+        for &t in st.fragment_textures.values() {
+            sync_texture_to_cpu(t);
+        }
+    }
     if indices.len() < 3 || (ptype != 3 && ptype != 4) {
         return;
     }
@@ -2184,6 +2610,7 @@ fn rasterize_draw(enc_id: usize, ptype: usize, indices: &[u32]) {
             buffer_idx: 0,
             offset: 0,
             format: 30,
+            index: 0,
         });
     let cand_col_attr = pso
         .attrs
@@ -2504,6 +2931,34 @@ fn rasterize_draw(enc_id: usize, ptype: usize, indices: &[u32]) {
     };
     if tris.is_empty() {
         return;
+    }
+
+    // Hardware path: per-pixel work runs on the GPU; the triangles are
+    // batched until the encoder ends.
+    if gpu::available() {
+        let target = gpu::GpuTexRef {
+            pixels: Arc::clone(&target_arc),
+            width: tw,
+            height: th,
+            layout: gpu::TexelLayout::from_metal_format(target_pf),
+        };
+        let source = frag_snap.as_ref().map(|(w, h, pf, arc)| gpu::GpuTexRef {
+            pixels: Arc::clone(arc),
+            width: *w,
+            height: *h,
+            layout: gpu::TexelLayout::from_metal_format(*pf),
+        });
+        let (sx, sy) = (2.0 / tw as f32, 2.0 / th as f32);
+        let mut verts = Vec::with_capacity(tris.len() * 3);
+        for tri in &tris {
+            for v in tri {
+                verts.push([v.sx * sx - 1.0, v.sy * sy - 1.0, v.u, v.v, v.col[0], v.col[1], v.col[2], v.col[3]]);
+            }
+        }
+        let draw = gpu::GpuDraw { source, blend: pso.blend_enabled, verts };
+        if gpu::queue_draw(enc_id, &target, draw) {
+            return;
+        }
     }
 
     let mut frag_owned: Option<Vec<u8>> = None;
@@ -2909,7 +3364,160 @@ extern "C" fn enc_set_fragment_texture(this: Id, _cmd: Sel, tex: Id, idx: usize)
         st.fragment_textures.insert(idx, tex as usize);
     }
 }
+fn with_enc(this: Id, f: impl FnOnce(&mut RenderEncoderState)) {
+    if let Some(st) = render_encoders().lock().unwrap().get_mut(&(this as usize)) {
+        f(st);
+    }
+}
+extern "C" fn enc_set_fragment_buffer(this: Id, _cmd: Sel, buf: Id, offset: usize, idx: usize) {
+    with_enc(this, |st| {
+        st.fragment_buffers.insert(idx, (buf as usize, offset));
+        st.fragment_bytes.remove(&idx);
+    });
+}
+extern "C" fn enc_set_fragment_buffer_offset(this: Id, _cmd: Sel, offset: usize, idx: usize) {
+    with_enc(this, |st| {
+        if let Some(e) = st.fragment_buffers.get_mut(&idx) {
+            e.1 = offset;
+        }
+    });
+}
+extern "C" fn enc_set_fragment_bytes(this: Id, _cmd: Sel, ptr: *const u8, len: usize, idx: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    let v = unsafe { std::slice::from_raw_parts(ptr, len.min(1 << 20)) }.to_vec();
+    with_enc(this, |st| {
+        st.fragment_bytes.insert(idx, v);
+    });
+}
+extern "C" fn enc_set_vertex_texture(this: Id, _cmd: Sel, tex: Id, idx: usize) {
+    with_enc(this, |st| {
+        st.vertex_textures.insert(idx, tex as usize);
+    });
+}
+extern "C" fn enc_set_vertex_sampler(this: Id, _cmd: Sel, s: Id, idx: usize) {
+    with_enc(this, |st| {
+        st.vertex_samplers.insert(idx, s as usize);
+    });
+}
+extern "C" fn enc_set_fragment_sampler(this: Id, _cmd: Sel, s: Id, idx: usize) {
+    with_enc(this, |st| {
+        st.fragment_samplers.insert(idx, s as usize);
+    });
+}
+extern "C" fn enc_set_fragment_sampler_clamp(this: Id, _cmd: Sel, s: Id, _min: f32, _max: f32, idx: usize) {
+    enc_set_fragment_sampler(this, _cmd, s, idx);
+}
+extern "C" fn enc_set_vertex_sampler_clamp(this: Id, _cmd: Sel, s: Id, _min: f32, _max: f32, idx: usize) {
+    enc_set_vertex_sampler(this, _cmd, s, idx);
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NSRange {
+    pub location: usize,
+    pub length: usize,
+}
+extern "C" fn enc_set_vertex_buffers(this: Id, _cmd: Sel, bufs: *const Id, offs: *const usize, r: NSRange) {
+    with_enc(this, |st| {
+        for i in 0..r.length.min(31) {
+            let b = if bufs.is_null() { std::ptr::null_mut() } else { unsafe { *bufs.add(i) } };
+            let o = if offs.is_null() { 0 } else { unsafe { *offs.add(i) } };
+            st.vertex_buffers.insert(r.location + i, (b as usize, o));
+            st.vertex_bytes.remove(&(r.location + i));
+        }
+    });
+}
+extern "C" fn enc_set_fragment_buffers(this: Id, _cmd: Sel, bufs: *const Id, offs: *const usize, r: NSRange) {
+    with_enc(this, |st| {
+        for i in 0..r.length.min(31) {
+            let b = if bufs.is_null() { std::ptr::null_mut() } else { unsafe { *bufs.add(i) } };
+            let o = if offs.is_null() { 0 } else { unsafe { *offs.add(i) } };
+            st.fragment_buffers.insert(r.location + i, (b as usize, o));
+            st.fragment_bytes.remove(&(r.location + i));
+        }
+    });
+}
+extern "C" fn enc_set_fragment_textures(this: Id, _cmd: Sel, texs: *const Id, r: NSRange) {
+    with_enc(this, |st| {
+        for i in 0..r.length.min(128) {
+            let t = if texs.is_null() { std::ptr::null_mut() } else { unsafe { *texs.add(i) } };
+            st.fragment_textures.insert(r.location + i, t as usize);
+        }
+    });
+}
+extern "C" fn enc_set_vertex_textures(this: Id, _cmd: Sel, texs: *const Id, r: NSRange) {
+    with_enc(this, |st| {
+        for i in 0..r.length.min(128) {
+            let t = if texs.is_null() { std::ptr::null_mut() } else { unsafe { *texs.add(i) } };
+            st.vertex_textures.insert(r.location + i, t as usize);
+        }
+    });
+}
+extern "C" fn enc_set_fragment_samplers(this: Id, _cmd: Sel, ss: *const Id, r: NSRange) {
+    with_enc(this, |st| {
+        for i in 0..r.length.min(16) {
+            let t = if ss.is_null() { std::ptr::null_mut() } else { unsafe { *ss.add(i) } };
+            st.fragment_samplers.insert(r.location + i, t as usize);
+        }
+    });
+}
+extern "C" fn enc_set_vertex_samplers(this: Id, _cmd: Sel, ss: *const Id, r: NSRange) {
+    with_enc(this, |st| {
+        for i in 0..r.length.min(16) {
+            let t = if ss.is_null() { std::ptr::null_mut() } else { unsafe { *ss.add(i) } };
+            st.vertex_samplers.insert(r.location + i, t as usize);
+        }
+    });
+}
+extern "C" fn enc_set_depth_stencil(this: Id, _cmd: Sel, ds: Id) {
+    with_enc(this, |st| st.depth_stencil = ds as usize);
+}
+extern "C" fn enc_set_stencil_ref(this: Id, _cmd: Sel, v: u32) {
+    with_enc(this, |st| st.stencil_ref = v);
+}
+extern "C" fn enc_set_stencil_refs(this: Id, _cmd: Sel, front: u32, _back: u32) {
+    with_enc(this, |st| st.stencil_ref = front);
+}
+extern "C" fn enc_set_cull(this: Id, _cmd: Sel, v: usize) {
+    with_enc(this, |st| st.cull = v);
+}
+extern "C" fn enc_set_winding(this: Id, _cmd: Sel, v: usize) {
+    with_enc(this, |st| st.winding = v);
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MTLScissorRect {
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
+}
+extern "C" fn enc_set_scissor(this: Id, _cmd: Sel, r: MTLScissorRect) {
+    with_enc(this, |st| st.scissor = Some([r.x, r.y, r.width, r.height]));
+}
+extern "C" fn enc_set_scissors(this: Id, _cmd: Sel, rs: *const MTLScissorRect, n: usize) {
+    if !rs.is_null() && n > 0 {
+        let r = unsafe { *rs };
+        with_enc(this, |st| st.scissor = Some([r.x, r.y, r.width, r.height]));
+    }
+}
+
+/// Make a texture's CPU bytes current with GPU-only render output.
+pub(crate) fn sync_texture_to_cpu(id: usize) {
+    if let Some(snap) = tex_snapshot(id) {
+        gpu::air_exec::sync_to_cpu(&snap.pixels, matches!(snap.pixel_format, 80 | 81));
+    }
+}
+
+/// Snapshot of an encoder's state for the AIR draw path.
+pub(crate) fn encoder_state(enc: usize) -> Option<RenderEncoderState> {
+    render_encoders().lock().unwrap().get(&enc).cloned()
+}
+
 extern "C" fn enc_end_encoding(this: Id, _cmd: Sel) {
+    gpu::air_exec::end_encoder(this as usize);
+    gpu::flush_encoder(this as usize);
     render_encoders().lock().unwrap().remove(&(this as usize));
     encoder_to_cb().lock().unwrap().remove(&(this as usize));
 }
@@ -2921,9 +3529,46 @@ extern "C" fn enc_draw_primitives(this: Id, _cmd: Sel, ptype: usize, start: usiz
             st.draw_calls += 1;
         }
     }
+    draw_primitives_common(this, ptype, start, count, 1, 0);
+}
+fn draw_primitives_common(this: Id, ptype: usize, start: usize, count: usize, instances: usize, base_instance: usize) {
+    if gpu::air_exec::record_draw(
+        this as usize,
+        gpu::air_exec::DrawArgs { ptype, start, count, instances, base_instance, index: None, base_vertex: 0 },
+    ) {
+        return;
+    }
     let capped = count.min(4096 * 3);
     let indices: Vec<u32> = (0..capped).map(|i| (start + i) as u32).collect();
     rasterize_draw(this as usize, ptype, &indices);
+}
+extern "C" fn enc_draw_primitives_inst(this: Id, _cmd: Sel, ptype: usize, start: usize, count: usize, inst: usize) {
+    TOTAL_DRAW_CALLS.fetch_add(1, Ordering::Relaxed);
+    draw_primitives_common(this, ptype, start, count, inst, 0);
+}
+extern "C" fn enc_draw_primitives_inst_base(this: Id, _cmd: Sel, ptype: usize, start: usize, count: usize, inst: usize, base: usize) {
+    TOTAL_DRAW_CALLS.fetch_add(1, Ordering::Relaxed);
+    draw_primitives_common(this, ptype, start, count, inst, base);
+}
+#[allow(clippy::too_many_arguments)]
+extern "C" fn enc_draw_indexed_full(
+    this: Id,
+    _cmd: Sel,
+    ptype: usize,
+    icount: usize,
+    itype: usize,
+    ibuf: Id,
+    ioff: usize,
+    inst: usize,
+    base_vertex: isize,
+    base_instance: usize,
+) {
+    TOTAL_DRAW_CALLS.fetch_add(1, Ordering::Relaxed);
+    draw_indexed_common(this, ptype, icount, itype, ibuf, ioff, inst, base_vertex, base_instance);
+}
+extern "C" fn enc_draw_indexed_inst(this: Id, _cmd: Sel, ptype: usize, icount: usize, itype: usize, ibuf: Id, ioff: usize, inst: usize) {
+    TOTAL_DRAW_CALLS.fetch_add(1, Ordering::Relaxed);
+    draw_indexed_common(this, ptype, icount, itype, ibuf, ioff, inst, 0, 0);
 }
 extern "C" fn enc_draw_indexed(
     this: Id,
@@ -2940,7 +3585,35 @@ extern "C" fn enc_draw_indexed(
             st.draw_calls += 1;
         }
     }
+    draw_indexed_common(this, ptype, icount, itype, ibuf, ioff, 1, 0, 0);
+}
+#[allow(clippy::too_many_arguments)]
+fn draw_indexed_common(
+    this: Id,
+    ptype: usize,
+    icount: usize,
+    itype: usize,
+    ibuf: Id,
+    ioff: usize,
+    instances: usize,
+    base_vertex: isize,
+    base_instance: usize,
+) {
     if ibuf.is_null() || icount == 0 {
+        return;
+    }
+    if gpu::air_exec::record_draw(
+        this as usize,
+        gpu::air_exec::DrawArgs {
+            ptype,
+            start: 0,
+            count: icount,
+            instances,
+            base_instance,
+            index: Some((ibuf as usize, ioff, itype)),
+            base_vertex,
+        },
+    ) {
         return;
     }
     let capped = icount.min(4096 * 3);
@@ -3028,6 +3701,8 @@ extern "C" fn blit_copy_texture(
     if src_tex.is_null() || dst_tex.is_null() || src_size.width == 0 || src_size.height == 0 {
         return;
     }
+    sync_texture_to_cpu(src_tex as usize);
+    sync_texture_to_cpu(dst_tex as usize);
     let snaps = {
         let g = textures().lock().unwrap();
         let s = g
@@ -3041,6 +3716,13 @@ extern "C" fn blit_copy_texture(
     let Some(((sw, sh, src_arc), (dst_w, dst_h, dst_arc))) = snaps else {
         return;
     };
+    if std::env::var("PEAR_BLIT_TRACE").is_ok() {
+        eprintln!(
+            "[PearRuntime][blit] tex {:#x} {}x{} ({},{}) size {}x{} -> tex {:#x} {}x{} at ({},{})",
+            src_tex as usize, sw, sh, src_origin.x, src_origin.y, src_size.width, src_size.height,
+            dst_tex as usize, dst_w, dst_h, dst_origin.x, dst_origin.y
+        );
+    }
     let cols = src_size
         .width
         .min(sw.saturating_sub(src_origin.x))
@@ -3114,13 +3796,18 @@ extern "C" fn blit_copy_buffer_to_texture(
     if dst_level != 0 {
         return;
     }
+    let pf = textures().lock().unwrap().get(&(dst_tex as usize)).map(|t| t.pixel_format).unwrap_or(0);
+    let plane = replace_region_src_len(pf, src_size.width, src_size.height, src_bpr);
+    let planes = src_size.depth.max(1);
+    let need = if planes > 1 { _src_bpi.max(plane) * (planes - 1) + plane } else { plane };
     let src_bytes = {
         let g = buffers().lock().unwrap();
         let Some(src) = g.get(&(src_buf as usize)) else { return };
-        let Some(slice) = src.bytes.get(src_off..) else { return };
+        let end = src_off.saturating_add(need).min(src.bytes.len());
+        let Some(slice) = src.bytes.get(src_off..end) else { return };
         slice.to_vec()
     };
-    upload_texture_region_bytes(
+    upload_texture_slice(
         dst_tex as usize,
         MTLRegion {
             origin: dst_origin,
@@ -3128,6 +3815,8 @@ extern "C" fn blit_copy_buffer_to_texture(
         },
         &src_bytes,
         src_bpr,
+        _src_bpi,
+        _dst_slice,
     );
 }
 
@@ -3152,6 +3841,7 @@ extern "C" fn blit_copy_texture_to_buffer(
     if src_tex.is_null() || dst_buf.is_null() || src_size.width == 0 || src_size.height == 0 {
         return;
     }
+    sync_texture_to_cpu(src_tex as usize);
     let src_snap = {
         let g = textures().lock().unwrap();
         g.get(&(src_tex as usize))
@@ -3311,6 +4001,30 @@ extern "C" fn desc_copy_with_zone(this: Id, _cmd: Sel, _zone: *mut c_void) -> Id
         }
     }
     dst_id
+}
+/// Descriptor `dealloc`: drop the object's stored properties (so a later
+/// object at the same address starts clean) and release the sub-objects
+/// and references it holds.
+extern "C" fn desc_dealloc(this: Id, _cmd: Sel) {
+    let me = this as usize;
+    let held: Vec<usize> = {
+        let mut g = props_id().lock().unwrap();
+        let keys: Vec<(usize, usize)> = g.keys().filter(|k| k.0 == me).copied().collect();
+        keys.into_iter().filter_map(|k| g.remove(&k)).filter(|&v| v != 0).collect()
+    };
+    let slots: Vec<usize> = {
+        let mut g = subscript_slots().lock().unwrap();
+        let keys: Vec<(usize, usize)> = g.keys().filter(|k| k.0 == me).copied().collect();
+        keys.into_iter().filter_map(|k| g.remove(&k)).filter(|&v| v != 0).collect()
+    };
+    props_usize().lock().unwrap().retain(|k, _| k.0 != me);
+    props_f64().lock().unwrap().retain(|k, _| k.0 != me);
+    props_color().lock().unwrap().retain(|k, _| k.0 != me);
+    props_size().lock().unwrap().retain(|k, _| k.0 != me);
+    for v in held.into_iter().chain(slots) {
+        release(v as Id);
+    }
+    unsafe { dispose(this) };
 }
 extern "C" fn desc_copy(this: Id, cmd: Sel) -> Id {
     desc_copy_with_zone(this, cmd, std::ptr::null_mut())
@@ -3495,34 +4209,45 @@ pub fn register_classes() {
             &[
                 ("setRenderPipelineState:", i(enc_set_render_pipeline as *const ())),
                 ("renderCommandEncoder", i(mtl_ret_self as *const ())),
-                ("setDepthStencilState:", i(mtl_noop1 as *const ())),
-                ("setStencilReferenceValue:", i(mtl_noop1 as *const ())),
-                ("setCullMode:", i(mtl_noop1 as *const ())),
-                ("setFrontFacingWinding:", i(mtl_noop1 as *const ())),
+                ("setDepthStencilState:", i(enc_set_depth_stencil as *const ())),
+                ("setStencilReferenceValue:", i(enc_set_stencil_ref as *const ())),
+                ("setStencilFrontReferenceValue:backReferenceValue:", i(enc_set_stencil_refs as *const ())),
+                ("setCullMode:", i(enc_set_cull as *const ())),
+                ("setFrontFacingWinding:", i(enc_set_winding as *const ())),
                 ("setTriangleFillMode:", i(mtl_noop1 as *const ())),
                 ("setDepthClipMode:", i(mtl_noop1 as *const ())),
                 ("setDepthBias:slopeScale:clamp:", i(mtl_noop3 as *const ())),
                 ("setViewport:", i(enc_set_viewport as *const ())),
                 ("setViewports:count:", i(enc_set_viewports as *const ())),
-                ("setScissorRect:", i(mtl_noop1 as *const ())),
-                ("setScissorRects:count:", i(mtl_noop2 as *const ())),
+                ("setScissorRect:", i(enc_set_scissor as *const ())),
+                ("setScissorRects:count:", i(enc_set_scissors as *const ())),
                 ("setBlendColorRed:green:blue:alpha:", i(mtl_noop4 as *const ())),
                 ("setVertexBuffer:offset:atIndex:", i(enc_set_vertex_buffer as *const ())),
                 ("setVertexBufferOffset:atIndex:", i(enc_set_vertex_buffer_offset as *const ())),
                 ("setVertexBytes:length:atIndex:", i(enc_set_vertex_bytes as *const ())),
-                ("setVertexTexture:atIndex:", i(mtl_noop2 as *const ())),
-                ("setVertexSamplerState:atIndex:", i(mtl_noop2 as *const ())),
-                ("setFragmentBuffer:offset:atIndex:", i(mtl_noop3 as *const ())),
-                ("setFragmentBufferOffset:atIndex:", i(mtl_noop2 as *const ())),
-                ("setFragmentBytes:length:atIndex:", i(mtl_noop3 as *const ())),
+                ("setVertexTexture:atIndex:", i(enc_set_vertex_texture as *const ())),
+                ("setVertexTextures:withRange:", i(enc_set_vertex_textures as *const ())),
+                ("setVertexBuffers:offsets:withRange:", i(enc_set_vertex_buffers as *const ())),
+                ("setVertexSamplerState:atIndex:", i(enc_set_vertex_sampler as *const ())),
+                ("setVertexSamplerState:lodMinClamp:lodMaxClamp:atIndex:", i(enc_set_vertex_sampler_clamp as *const ())),
+                ("setVertexSamplerStates:withRange:", i(enc_set_vertex_samplers as *const ())),
+                ("setFragmentBuffer:offset:atIndex:", i(enc_set_fragment_buffer as *const ())),
+                ("setFragmentBuffers:offsets:withRange:", i(enc_set_fragment_buffers as *const ())),
+                ("setFragmentBufferOffset:atIndex:", i(enc_set_fragment_buffer_offset as *const ())),
+                ("setFragmentBytes:length:atIndex:", i(enc_set_fragment_bytes as *const ())),
                 ("setFragmentTexture:atIndex:", i(enc_set_fragment_texture as *const ())),
-                ("setFragmentSamplerState:atIndex:", i(mtl_noop2 as *const ())),
+                ("setFragmentTextures:withRange:", i(enc_set_fragment_textures as *const ())),
+                ("setFragmentSamplerState:atIndex:", i(enc_set_fragment_sampler as *const ())),
+                ("setFragmentSamplerState:lodMinClamp:lodMaxClamp:atIndex:", i(enc_set_fragment_sampler_clamp as *const ())),
+                ("setFragmentSamplerStates:withRange:", i(enc_set_fragment_samplers as *const ())),
                 ("useResource:usage:", i(mtl_noop2 as *const ())),
                 ("useHeap:", i(mtl_noop1 as *const ())),
                 ("drawPrimitives:vertexStart:vertexCount:", i(enc_draw_primitives as *const ())),
-                ("drawPrimitives:vertexStart:vertexCount:instanceCount:", i(enc_draw_primitives as *const ())),
+                ("drawPrimitives:vertexStart:vertexCount:instanceCount:", i(enc_draw_primitives_inst as *const ())),
+                ("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:", i(enc_draw_primitives_inst_base as *const ())),
                 ("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:", i(enc_draw_indexed as *const ())),
-                ("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:", i(enc_draw_indexed as *const ())),
+                ("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:", i(enc_draw_indexed_inst as *const ())),
+                ("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:", i(enc_draw_indexed_full as *const ())),
                 ("endEncoding", i(enc_end_encoding as *const ())),
                 ("pushDebugGroup:", i(mtl_noop1 as *const ())),
                 ("popDebugGroup", i(mtl_noop0 as *const ())),
@@ -3595,7 +4320,7 @@ pub fn register_classes() {
                 ("pixelFormat", i(tex_pixel_format as *const ())),
                 ("textureType", i(tex_type as *const ())),
                 ("mipmapLevelCount", i(tex_mips as *const ())),
-                ("arrayLength", i(mtl_one as *const ())),
+                ("arrayLength", i(tex_array_length as *const ())),
                 ("sampleCount", i(mtl_one as *const ())),
                 ("storageMode", i(mtl_zero as *const ())),
                 ("usage", i(tex_usage as *const ())),
@@ -3722,6 +4447,7 @@ pub fn register_classes() {
             "MTLRenderPipelineDescriptor",
             32,
             &[
+                ("dealloc", i(desc_dealloc as *const ())),
                 ("label", i(prop_get_id as *const ())),
                 ("setLabel:", i(prop_set_id as *const ())),
                 ("vertexFunction", i(prop_get_id as *const ())),
@@ -3755,6 +4481,7 @@ pub fn register_classes() {
             "MTLRenderPassDescriptor",
             32,
             &[
+                ("dealloc", i(desc_dealloc as *const ())),
                 ("colorAttachments", i(render_pass_color_attachments as *const ())),
                 ("depthAttachment", i(render_pass_depth_attachment as *const ())),
                 ("setDepthAttachment:", i(prop_set_id as *const ())),
@@ -3779,6 +4506,7 @@ pub fn register_classes() {
             "MTLRenderPassColorAttachmentDescriptorArray",
             32,
             &[
+                ("dealloc", i(desc_dealloc as *const ())),
                 ("objectAtIndexedSubscript:", i(color_attach_at as *const ())),
                 ("setObject:atIndexedSubscript:", i(subscript_set as *const ())),
             ],
@@ -3790,6 +4518,7 @@ pub fn register_classes() {
             "MTLRenderPipelineColorAttachmentDescriptorArray",
             32,
             &[
+                ("dealloc", i(desc_dealloc as *const ())),
                 ("objectAtIndexedSubscript:", i(pipe_color_attach_at as *const ())),
                 ("setObject:atIndexedSubscript:", i(subscript_set as *const ())),
             ],
@@ -3801,6 +4530,7 @@ pub fn register_classes() {
             "MTLRenderPassColorAttachmentDescriptor",
             32,
             &[
+                ("dealloc", i(desc_dealloc as *const ())),
                 ("texture", i(prop_get_id as *const ())),
                 ("setTexture:", i(prop_set_id as *const ())),
                 ("resolveTexture", i(prop_get_id as *const ())),
@@ -3826,6 +4556,7 @@ pub fn register_classes() {
             "MTLRenderPassDepthAttachmentDescriptor",
             32,
             &[
+                ("dealloc", i(desc_dealloc as *const ())),
                 ("texture", i(prop_get_id as *const ())),
                 ("setTexture:", i(prop_set_id as *const ())),
                 ("level", i(prop_get_usize as *const ())),
@@ -3849,6 +4580,7 @@ pub fn register_classes() {
             "MTLRenderPipelineColorAttachmentDescriptor",
             32,
             &[
+                ("dealloc", i(desc_dealloc as *const ())),
                 ("pixelFormat", i(prop_get_usize as *const ())),
                 ("setPixelFormat:", i(prop_set_usize as *const ())),
                 ("isBlendingEnabled", i(prop_get_bool_is as *const ())),
@@ -3878,6 +4610,7 @@ pub fn register_classes() {
             "MTLVertexDescriptor",
             32,
             &[
+                ("dealloc", i(desc_dealloc as *const ())),
                 ("attributes", i(vdesc_attributes as *const ())),
                 ("layouts", i(vdesc_layouts as *const ())),
                 ("reset", i(mtl_noop0 as *const ())),
@@ -3892,6 +4625,7 @@ pub fn register_classes() {
             "MTLVertexAttributeDescriptorArray",
             32,
             &[
+                ("dealloc", i(desc_dealloc as *const ())),
                 ("objectAtIndexedSubscript:", i(vertex_attr_at as *const ())),
                 ("setObject:atIndexedSubscript:", i(subscript_set as *const ())),
             ],
@@ -3903,6 +4637,7 @@ pub fn register_classes() {
             "MTLVertexBufferLayoutDescriptorArray",
             32,
             &[
+                ("dealloc", i(desc_dealloc as *const ())),
                 ("objectAtIndexedSubscript:", i(vertex_layout_at as *const ())),
                 ("setObject:atIndexedSubscript:", i(subscript_set as *const ())),
             ],
@@ -3914,6 +4649,7 @@ pub fn register_classes() {
             "MTLVertexAttributeDescriptor",
             32,
             &[
+                ("dealloc", i(desc_dealloc as *const ())),
                 ("format", i(prop_get_usize as *const ())),
                 ("setFormat:", i(prop_set_usize as *const ())),
                 ("offset", i(prop_get_usize as *const ())),
@@ -3929,6 +4665,7 @@ pub fn register_classes() {
             "MTLVertexBufferLayoutDescriptor",
             32,
             &[
+                ("dealloc", i(desc_dealloc as *const ())),
                 ("stride", i(prop_get_usize as *const ())),
                 ("setStride:", i(prop_set_usize as *const ())),
                 ("stepFunction", i(prop_get_usize as *const ())),
@@ -3945,6 +4682,7 @@ pub fn register_classes() {
             "MTLDepthStencilDescriptor",
             32,
             &[
+                ("dealloc", i(desc_dealloc as *const ())),
                 ("depthCompareFunction", i(prop_get_usize as *const ())),
                 ("setDepthCompareFunction:", i(prop_set_usize as *const ())),
                 ("isDepthWriteEnabled", i(prop_get_bool_is as *const ())),
@@ -3967,6 +4705,7 @@ pub fn register_classes() {
             "MTLSamplerDescriptor",
             32,
             &[
+                ("dealloc", i(desc_dealloc as *const ())),
                 ("minFilter", i(prop_get_usize as *const ())),
                 ("setMinFilter:", i(prop_set_usize as *const ())),
                 ("magFilter", i(prop_get_usize as *const ())),
@@ -3980,6 +4719,16 @@ pub fn register_classes() {
                 ("rAddressMode", i(prop_get_usize as *const ())),
                 ("setRAddressMode:", i(prop_set_usize as *const ())),
                 ("maxAnisotropy", i(prop_get_usize as *const ())),
+                ("compareFunction", i(prop_get_usize as *const ())),
+                ("setCompareFunction:", i(prop_set_usize as *const ())),
+                ("lodMinClamp", i(prop_get_f64_zero as *const ())),
+                ("setLodMinClamp:", i(prop_set_f32 as *const ())),
+                ("lodMaxClamp", i(prop_get_f64_zero as *const ())),
+                ("setLodMaxClamp:", i(prop_set_f32 as *const ())),
+                ("normalizedCoordinates", i(prop_get_usize as *const ())),
+                ("setNormalizedCoordinates:", i(prop_set_usize as *const ())),
+                ("supportArgumentBuffers", i(prop_get_usize as *const ())),
+                ("setSupportArgumentBuffers:", i(prop_set_usize as *const ())),
                 ("setMaxAnisotropy:", i(prop_set_usize as *const ())),
                 ("label", i(prop_get_id as *const ())),
                 ("setLabel:", i(prop_set_id as *const ())),
@@ -4055,6 +4804,7 @@ pub fn register_classes() {
             "MTLStencilDescriptor",
             32,
             &[
+                ("dealloc", i(desc_dealloc as *const ())),
                 ("stencilCompareFunction", i(prop_get_usize as *const ())),
                 ("setStencilCompareFunction:", i(prop_set_usize as *const ())),
                 ("stencilFailureOperation", i(prop_get_usize as *const ())),

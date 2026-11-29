@@ -88,6 +88,38 @@ container exec pear-linux-box bash -c 'cd /work && PEAR_HEADLESS=1 PEAR_HEADLESS
 - `SecKey*` now does real RSA (`rsa.rs`); `PEAR_SEC_TRACE=1` logs key creation, crypt and verify calls.
 - Tests: macOS **95/95**, Linux **111/111** (run the Linux suite in `pear-linux-box`, which has `libobjc` for `pear-core`).
 
+### Phase 5.25 — Linux X11 presentation
+
+- CPU-rendered frames reach the X11 window without Vulkan (`HostPlatform::present_pixels` → `XPutImage` on the Linux run loop).
+- Windowed test in `pear-linux-4g`: Xvfb and its libraries are copied to `/work/build/linux-rt/x11` (`ln -sf .../x11/bin/xkbcomp /usr/bin/xkbcomp`, `ln -s .../x11/share/xkb /usr/share/X11/xkb`, `LD_LIBRARY_PATH=/work/build/linux-rt/x11/lib:/work/build/linux-rt/lib`), then `Xvfb :99 -screen 0 1280x720x24 &` and `DISPLAY=:99 ./build/linux-rt/pearruntime <app>`; capture with `import -window root`.
+- `--list-host-passthrough` also prints libc++ string-ABI risks (Genshin: 0). Remaining-work table: roadmap §3b.
+
+### Phase 5.26 — Hardware-accelerated rasterization
+
+- `pear-metal-vk/src/gpu.rs`: draws are batched per render encoder and executed as one Vulkan render pass at `endEncoding` (rasterization, nearest/repeat sampling, colour modulation, source-over blend on the GPU); the result is copied back into the texture's CPU bytes. Source textures stay GPU-resident, keyed by `TexPixels` version.
+- Vertex processing is still the CPU heuristic in `rasterize_draw`; real Metal shaders need the AIR→SPIR-V translator (next).
+- GPU dev loop on this Mac: `PEAR_VULKAN_LIB="$HOME/Library/Application Support/PearSilicon/Engines/metalsharp-6.5/Runtime/MetalSharp-Wine.app/Contents/lib/libMoltenVK.dylib" MVK_CONFIG_LOG_LEVEL=1 PEAR_GPU_TRACE=1` (Apple A18 Pro). `PEAR_GPU=0` forces the CPU rasterizer, `PEAR_VULKAN=0` disables Vulkan entirely.
+- Genshin 450 frames: CPU 62 s wall / 45 s CPU vs GPU 31 s / 9 s. Tests: macOS **98/98**, Linux **114/114**.
+
+### Phase 5.27 — AIR → SPIR-V translator
+
+- `bitcode.rs` (clean-room LLVM bitstream + module reader) and `air.rs` (entry-point reflection + SPIR-V 1.3 emitter). Multi-block CFGs use a loop+switch dispatcher; buffers are `StorageBuffer` runtime-array blocks with Metal layout; `half` is native `Float16` (the device now enables `shaderFloat16` / 16-bit storage).
+- Genshin corpus (1,869 unique shaders extracted from `Data/*.assets` MTLB payloads): 1,863 translate, 1,862 build real pipelines on MoltenVK. Knobs: `PEAR_AIR_CORPUS=<dir of .bc>` for `air_corpus_inventory`, `air_translate_corpus`, `air_corpus_on_gpu` (with `PEAR_VULKAN_LIB`), `PEAR_AIR_DUMP=<file.bc>` for `air_dump`.
+- Not yet wired into draws: next is mapping `MTLRenderPipelineState` + encoder bindings onto `gpu::create_air_pipeline`.
+- Tests: macOS **106/106**, Linux **122/122**.
+
+### Phase 5.28 — Draws run the game's own shaders
+
+- `gpu/air_exec.rs` records draws per render encoder and executes them at `endEncoding` as one Vulkan render pass with the translated AIR shaders (`air.rs`). Colour targets live on the GPU in their real formats; 8-bit/RGBA16F targets are read back to the CPU bytes, GPU-only formats sync on demand (`sync_texture_to_cpu`, hooked into blits and `getBytes`).
+- `objc_metal` now records fragment buffers/bytes, samplers, vertex textures, depth-stencil state, cull/winding, scissor and instanced draws; descriptor classes have a `dealloc` that clears their stored properties (address reuse used to inherit stale attachments).
+- Genshin on MoltenVK: the deferred pipeline (G-buffer → lighting → blur → composite → UI) renders the 3D title scene behind the dialog; 450 frames in 43 s. Debug knobs: `PEAR_AIR=0`, `PEAR_AIR_DRAWS=1`, `PEAR_AIR_DUMP_DIR`/`PEAR_AIR_DUMP_FROM`, `PEAR_MSL_DUMP_DIR`, `PEAR_BLIT_TRACE=1`.
+- Tests: macOS **109/109**, Linux **125/125** (the first Linux run after a rebuild failed once in `pear-metal-vk` and did not reproduce in four further runs).
+
+### Phase 5.29 — Texture layers and lazy readback
+
+- `TextureState.layers`: array slices / cube faces are stored back to back; `replaceRegion:…slice:` and buffer→texture blits target the right slice and 3D plane. The GPU path uploads every layer.
+- Colour targets are no longer read back after each pass: they are marked dirty and `sync_texture_to_cpu` copies them when a CPU reader or writer needs them (present, blits, `getBytes`, `replaceRegion`, fallback rasterizer). `discard_gpu_copy` is called after a full CPU clear. Genshin 450 frames: 40 s wall, 11.6 s CPU.
+
 ## 4. Exact Build, Test & Probe Commands
 
 ### Run the 12-Crate Pure-Rust Test Suite

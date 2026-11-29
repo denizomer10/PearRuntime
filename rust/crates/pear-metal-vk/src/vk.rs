@@ -376,6 +376,12 @@ pub struct VkContext {
     command_pool: u64,
     device_name: String,
     swapchains: Mutex<HashMap<(usize, u64), VkWindowSwapchain>>,
+    /// `vkQueueSubmit`/`vkQueuePresentKHR` need external synchronisation of the
+    /// queue; the presenter and the GPU renderer both submit to it.
+    queue_lock: Mutex<()>,
+    /// `shaderFloat16` and `storageBuffer16BitAccess` were enabled.
+    pub shader_float16: bool,
+    pub storage16: bool,
     vk_destroy_device: Option<unsafe extern "C" fn(*mut c_void, *const c_void)>,
     vk_destroy_instance: Option<unsafe extern "C" fn(*mut c_void, *const c_void)>,
     vk_create_shader_module:
@@ -450,22 +456,98 @@ pub struct VkContext {
     >,
 }
 
+#[repr(C)]
+struct FeatFeatures2 {
+    s_type: u32,
+    p_next: *mut c_void,
+    v: [u32; 55],
+}
+#[repr(C)]
+struct FeatF16I8 {
+    s_type: u32,
+    p_next: *mut c_void,
+    v: [u32; 2],
+}
+#[repr(C)]
+struct FeatStorage16 {
+    s_type: u32,
+    p_next: *mut c_void,
+    v: [u32; 4],
+}
+#[repr(C)]
+struct FeatStorage8 {
+    s_type: u32,
+    p_next: *mut c_void,
+    v: [u32; 3],
+}
+
+unsafe fn enumerate_instance_extensions(
+    gipa: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
+) -> Vec<std::ffi::CString> {
+    let raw = gipa(std::ptr::null_mut(), c"vkEnumerateInstanceExtensionProperties".as_ptr());
+    if raw.is_null() {
+        return Vec::new();
+    }
+    let f: unsafe extern "C" fn(*const c_char, *mut u32, *mut u8) -> i32 = std::mem::transmute(raw);
+    read_extension_names(|count, buf| f(std::ptr::null(), count, buf))
+}
+
+unsafe fn enumerate_device_extensions(
+    gipa: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
+    instance: *mut c_void,
+    physical_device: *mut c_void,
+) -> Vec<std::ffi::CString> {
+    let raw = gipa(instance, c"vkEnumerateDeviceExtensionProperties".as_ptr());
+    if raw.is_null() {
+        return Vec::new();
+    }
+    let f: unsafe extern "C" fn(*mut c_void, *const c_char, *mut u32, *mut u8) -> i32 = std::mem::transmute(raw);
+    read_extension_names(|count, buf| f(physical_device, std::ptr::null(), count, buf))
+}
+
+/// `VkExtensionProperties` is `char extensionName[256]; uint32_t specVersion` (260 bytes).
+unsafe fn read_extension_names(mut call: impl FnMut(*mut u32, *mut u8) -> i32) -> Vec<std::ffi::CString> {
+    let mut count = 0u32;
+    if call(&mut count, std::ptr::null_mut()) != VK_SUCCESS || count == 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; count as usize * 260];
+    let r = call(&mut count, buf.as_mut_ptr());
+    if r != VK_SUCCESS && r != 5 {
+        return Vec::new();
+    }
+    buf.chunks_exact(260)
+        .take(count as usize)
+        .filter_map(|c| std::ffi::CStr::from_bytes_until_nul(&c[..256]).ok().map(|s| s.to_owned()))
+        .collect()
+}
+
 unsafe impl Send for VkContext {}
 unsafe impl Sync for VkContext {}
 
 impl VkContext {
     pub fn try_create() -> Option<Self> {
         unsafe {
+            if std::env::var("PEAR_VULKAN").map(|v| v == "0").unwrap_or(false) {
+                return None;
+            }
             let mut lib = std::ptr::null_mut();
-            for name in [
-                c"libvulkan.so.1",
-                c"libvulkan.so",
-                c"libvulkan.1.dylib",
-                c"libMoltenVK.dylib",
-            ] {
-                lib = dlopen(name.as_ptr(), 1);
-                if !lib.is_null() {
-                    break;
+            if let Ok(path) = std::env::var("PEAR_VULKAN_LIB") {
+                if let Ok(c) = std::ffi::CString::new(path) {
+                    lib = dlopen(c.as_ptr(), 1);
+                }
+            }
+            if lib.is_null() {
+                for name in [
+                    c"libvulkan.so.1",
+                    c"libvulkan.so",
+                    c"libvulkan.1.dylib",
+                    c"libMoltenVK.dylib",
+                ] {
+                    lib = dlopen(name.as_ptr(), 1);
+                    if !lib.is_null() {
+                        break;
+                    }
                 }
             }
             if lib.is_null() {
@@ -499,11 +581,33 @@ impl VkContext {
             };
 
             let mut instance: *mut c_void = std::ptr::null_mut();
-            let exts = [c"VK_KHR_surface".as_ptr(), c"VK_KHR_xlib_surface".as_ptr()];
+            // Only request instance extensions the loader actually offers; a
+            // portability (MoltenVK-style) driver is hidden unless
+            // VK_KHR_portability_enumeration is enabled with its create flag.
+            let available = enumerate_instance_extensions(vk_get_instance_proc_addr);
+            let mut exts: Vec<*const c_char> = Vec::new();
+            let mut inst_flags = 0u32;
+            for want in [
+                c"VK_KHR_surface",
+                c"VK_KHR_xlib_surface",
+                c"VK_KHR_portability_enumeration",
+                c"VK_KHR_get_physical_device_properties2",
+            ] {
+                if available.iter().any(|n| n.as_bytes() == want.to_bytes()) {
+                    exts.push(want.as_ptr());
+                    if want == c"VK_KHR_portability_enumeration" {
+                        inst_flags |= 0x1; // VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR
+                    }
+                }
+            }
+            if available.is_empty() {
+                exts.push(c"VK_KHR_surface".as_ptr());
+                exts.push(c"VK_KHR_xlib_surface".as_ptr());
+            }
             let mut ci = VkInstanceCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
                 p_next: std::ptr::null(),
-                flags: 0,
+                flags: inst_flags,
                 p_application_info: &app_info,
                 enabled_layer_count: 0,
                 pp_enabled_layer_names: std::ptr::null(),
@@ -511,6 +615,7 @@ impl VkContext {
                 pp_enabled_extension_names: exts.as_ptr(),
             };
             if vk_create_instance(&ci, std::ptr::null(), &mut instance) != VK_SUCCESS {
+                ci.flags = 0;
                 ci.enabled_extension_count = 0;
                 ci.pp_enabled_extension_names = std::ptr::null();
                 if vk_create_instance(&ci, std::ptr::null(), &mut instance) != VK_SUCCESS || instance.is_null() {
@@ -584,10 +689,46 @@ impl VkContext {
                 queue_count: 1,
                 p_queue_priorities: &prio,
             };
-            let dev_exts = [c"VK_KHR_swapchain".as_ptr()];
+            let dev_available = enumerate_device_extensions(vk_get_instance_proc_addr, instance, physical_device);
+            let mut dev_exts: Vec<*const c_char> = Vec::new();
+            for want in [
+                c"VK_KHR_swapchain",
+                c"VK_KHR_portability_subset",
+                c"VK_KHR_shader_float16_int8",
+                c"VK_KHR_16bit_storage",
+                c"VK_KHR_8bit_storage",
+                c"VK_KHR_storage_buffer_storage_class",
+            ] {
+                if dev_available.is_empty() && want == c"VK_KHR_swapchain"
+                    || dev_available.iter().any(|n| n.as_bytes() == want.to_bytes())
+                {
+                    dev_exts.push(want.as_ptr());
+                }
+            }
+            // Feature chain: everything the device offers, plus the 16/8-bit
+            // features translated AIR shaders rely on (half math, half data
+            // in buffers).
+            let mut s8 = FeatStorage8 { s_type: 1000177000, p_next: std::ptr::null_mut(), v: [0; 3] };
+            let mut s16 = FeatStorage16 { s_type: 1000083000, p_next: &mut s8 as *mut _ as *mut c_void, v: [0; 4] };
+            let mut f16 = FeatF16I8 { s_type: 1000082000, p_next: &mut s16 as *mut _ as *mut c_void, v: [0; 2] };
+            let mut feats = FeatFeatures2 { s_type: 1000059000, p_next: &mut f16 as *mut _ as *mut c_void, v: [0; 55] };
+            let mut have_features2 = false;
+            for name in [c"vkGetPhysicalDeviceFeatures2", c"vkGetPhysicalDeviceFeatures2KHR"] {
+                let raw = vk_get_instance_proc_addr(instance, name.as_ptr());
+                if !raw.is_null() {
+                    let get: unsafe extern "C" fn(*mut c_void, *mut FeatFeatures2) = std::mem::transmute(raw);
+                    get(physical_device, &mut feats);
+                    have_features2 = true;
+                    break;
+                }
+            }
+            // Robust buffer access costs performance and Metal apps do not rely on it.
+            feats.v[0] = 0;
+            let shader_float16 = have_features2 && f16.v[0] != 0;
+            let storage16 = have_features2 && s16.v[0] != 0;
             let mut dci = VkDeviceCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-                p_next: std::ptr::null(),
+                p_next: if have_features2 { &feats as *const _ as *const c_void } else { std::ptr::null() },
                 flags: 0,
                 queue_create_info_count: 1,
                 p_queue_create_infos: &qci,
@@ -603,6 +744,7 @@ impl VkContext {
             {
                 dci.enabled_extension_count = 0;
                 dci.pp_enabled_extension_names = std::ptr::null();
+                dci.p_next = std::ptr::null();
                 if vk_create_device(physical_device, &dci, std::ptr::null(), &mut device)
                     != VK_SUCCESS
                     || device.is_null()
@@ -656,6 +798,9 @@ impl VkContext {
                 command_pool,
                 device_name,
                 swapchains: Mutex::new(HashMap::new()),
+                queue_lock: Mutex::new(()),
+                shader_float16,
+                storage16,
                 vk_destroy_device,
                 vk_destroy_instance,
                 vk_create_shader_module: vk_fn!(load_dev, c"vkCreateShaderModule"),
@@ -690,6 +835,45 @@ impl VkContext {
                 vk_unmap_memory: vk_fn!(load_dev, c"vkUnmapMemory"),
                 vk_cmd_copy_buffer_to_image: vk_fn!(load_dev, c"vkCmdCopyBufferToImage"),
             })
+        }
+    }
+
+    /// Raw handles for other in-crate Vulkan users (the GPU renderer).
+    pub fn raw_device(&self) -> *mut c_void {
+        self.device
+    }
+    pub fn raw_physical_device(&self) -> *mut c_void {
+        self.physical_device
+    }
+    pub fn raw_queue(&self) -> *mut c_void {
+        self.queue
+    }
+    pub fn queue_family_index(&self) -> u32 {
+        self.q_idx
+    }
+    pub fn lock_queue(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.queue_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// `vkGetInstanceProcAddr(instance, name)`.
+    pub fn instance_proc(&self, name: &CStr) -> *mut c_void {
+        unsafe {
+            let gipa = dlsym(self.lib, c"vkGetInstanceProcAddr".as_ptr());
+            if gipa.is_null() {
+                return std::ptr::null_mut();
+            }
+            let gipa: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void = std::mem::transmute(gipa);
+            gipa(self.instance, name.as_ptr())
+        }
+    }
+    /// `vkGetDeviceProcAddr(device, name)`.
+    pub fn device_proc(&self, name: &CStr) -> *mut c_void {
+        let gdpa = self.instance_proc(c"vkGetDeviceProcAddr");
+        if gdpa.is_null() {
+            return std::ptr::null_mut();
+        }
+        unsafe {
+            let gdpa: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void = std::mem::transmute(gdpa);
+            gdpa(self.device, name.as_ptr())
         }
     }
 
@@ -1029,6 +1213,7 @@ impl VkContext {
         };
 
         let key = (dpy as usize, win);
+        let _queue = self.lock_queue();
         let mut guard = self.swapchains.lock().unwrap();
         let need_recreate = guard
             .get(&key)

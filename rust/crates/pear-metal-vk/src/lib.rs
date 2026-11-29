@@ -1,7 +1,10 @@
 //! Clean-room Metal → Vulkan + `MTLB`/AIR → SPIR-V compatibility layer
 //! built on `pear-libobjc`, `pear-foundation`, `pear-graphics`, and `pear-host`.
 
+pub mod air;
 pub mod astc;
+pub mod bitcode;
+pub mod gpu;
 pub mod mtlb;
 pub mod objc_metal;
 pub mod spirv;

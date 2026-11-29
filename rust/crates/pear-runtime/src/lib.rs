@@ -6250,6 +6250,26 @@ pub fn init() {
     }
 }
 
+static LIBCXX_ABI_RISKS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Records libc++ imports that carry `std::basic_string` (or string streams)
+/// but resolve to the host libc++. On Linux that library uses the standard
+/// string layout while guest code inlines Apple's alternate layout, so each
+/// of these needs an Apple-layout implementation in `libcxx_abi.rs`.
+fn note_libcxx_abi_risk(symbol: &str) {
+    if cfg!(target_os = "linux") && symbol.contains("basic_string") {
+        let mut v = LIBCXX_ABI_RISKS.lock().unwrap();
+        if !v.iter().any(|s| s == symbol) {
+            v.push(symbol.to_string());
+        }
+    }
+}
+
+/// libc++ imports bound to the host library despite a string-layout mismatch.
+pub fn libcxx_abi_risks() -> Vec<String> {
+    LIBCXX_ABI_RISKS.lock().unwrap().clone()
+}
+
 /// Reports an unrecoverable C++ library error raised by a pear-provided
 /// libc++ entry point (pear cannot throw host C++ exceptions into guests).
 pub(crate) fn cxx_throw_abort(what: &str) -> ! {
@@ -6448,7 +6468,10 @@ fn libcxx_symbol(symbol: &str) -> Option<usize> {
         | "__ZNKSt3__120__vector_base_commonILb1EE20__throw_out_of_rangeEv"
         | "__ZNKSt3__121__basic_string_commonILb1EE20__throw_length_errorEv"
         | "__ZNSt20bad_array_new_lengthC1Ev" => Some(apple_libcxx::throw_abort as *const () as usize),
-        _ => dlopen_dlsym(&[c"libc++.so.1", c"libc++abi.so.1", c"libstdc++.so.6"], symbol),
+        _ => {
+            note_libcxx_abi_risk(symbol);
+            dlopen_dlsym(&[c"libc++.so.1", c"libc++abi.so.1", c"libstdc++.so.6"], symbol)
+        }
     }
 }
 

@@ -117,6 +117,57 @@ Diğer Linux düzeltmeleri: guest `mmap`/`vm_allocate` istekleri iOS adres model
 - `SecKey` artık gerçek RSA kullanıyor ([`rsa.rs`](../rust/crates/pear-runtime/src/rsa.rs)): Montgomery üs alma, PKCS#1/SPKI/PKCS#8 DER, PKCS#1 v1.5 ve OAEP şifreleme/çözme, PKCS#1 v1.5 imza/doğrulama. Önceden `SecKeyDecrypt` veriyi kopyalıyor, imza doğrulamaları her zaman başarılı dönüyordu.
 - Sıradaki adım: yeni bir istemci sürümüyle (veya güncel bir IPA ile) dispatch'in `retcode = 0` döndüğü durumu doğrulamak; ardından `query_cur_region` ve giriş akışı.
 
+
+### Faz 5.25 — Linux X11 pencere sunumu ve libc++ ABI denetimi (**Tamamlandı**)
+- Linux'ta CPU rasterizer kareleri artık Vulkan olmadan da pencereye ulaşıyor: `HostPlatform::present_pixels` son kareyi saklıyor, Linux host ana thread'deki olay döngüsünde `XPutImage` ile X11 penceresine basıyor (Xlib yalnız ana thread'den kullanılır). Xvfb altında Genshin gerçek bir X11 penceresinde 4204 diyaloğuna kadar çiziliyor.
+- `--list-host-passthrough` artık **libc++ string-ABI risklerini** de listeliyor: Linux'ta konak libc++'ına düşen ve `basic_string` taşıyan importlar. Genshin için sayı 0.
+- `PEAR_HOST_TRACE=1`: Linux host pencere/sunum izi.
+
+### Faz 5.26 — Donanım hızlandırmalı rasterizasyon (Vulkan) (**Tamamlandı, ilk adım**)
+- Yeni [`gpu.rs`](../rust/crates/pear-metal-vk/src/gpu.rs): çizimlerin piksel işi (rasterizasyon, en yakın komşu + tekrar örnekleme, vertex rengi çarpımı, source-over blending) artık GPU'da. Çizimler render encoder başına toplanıyor, `endEncoding` anında tek bir Vulkan render pass olarak çalışıyor; sonuç Metal dokusunun CPU belleğine geri kopyalanıyor (blit, `getBytes` ve sunum aynen çalışıyor). Kaynak dokular GPU'da önbellekte kalıyor ve yalnızca CPU tarafındaki sürüm sayacı değişince yeniden yükleniyor (`TexPixels`).
+- Shader'lar elle üretilen SPIR-V (vertex: konum/UV/renk aktarımı; fragment: `texture(uv) * renk`). R8 kaynaklar `(R,R,R,1)` görünüm swizzle'ı ile, dokusuz çizimler 1×1 beyaz doku ile CPU kurallarına birebir uyuyor.
+- Vulkan yükleyicisi taşınabilir sürücüleri (`VK_KHR_portability_enumeration`, `VK_KHR_portability_subset`) destekliyor; `PEAR_VULKAN_LIB=<libvulkan|libMoltenVK yolu>`, `PEAR_VULKAN=0`, `PEAR_GPU=0`, `PEAR_GPU_TRACE=1`.
+- Doğrulama (Mac'te MoltenVK → Apple GPU): pear-metal-vk testlerinin 19'u da GPU yolunda geçiyor (CPU piksel eşliği testleri dahil). Genshin 450 kare: CPU yolu 62 sn duvar / 45 sn CPU, GPU yolu **31 sn / 9 sn**; 2.970 GPU pass'i, kare içeriği aynı (CPU yolundaki köşegen dikiş artefaktları GPU'da yok).
+- Sınırlar: köşe işleme hâlâ CPU'daki sezgisel dönüşümle yapılıyor (gerçek vertex/fragment shader'lar çalışmıyor); her pass sonunda GPU→CPU geri okuma var; Linux'ta donanım sürücüsüyle henüz denenmedi (kapta Vulkan sürücüsü yok, CPU yoluna düşüyor).
+
+### Faz 5.27 — AIR → SPIR-V shader çevirici (**Tamamlandı, çevirici katmanı**)
+- [`bitcode.rs`](../rust/crates/pear-metal-vk/src/bitcode.rs): temiz-oda LLVM bitstream okuyucu (abbrev, BLOCKINFO, VBR/char6/dizi/blob) ve modül çözümleyici: tipler, global'ler, sabitler, meta veri (STRINGS, düğümler, adlandırılmış), fonksiyon gövdeleri ve göreli değer kimlikleri. Genshin'in 1.869 benzersiz AIR shader'ının (275 vertex, 1.594 fragment; `air64-apple-ios11.0.0`, typed pointer) **tamamı** hatasız çözümleniyor.
+- [`air.rs`](../rust/crates/pear-metal-vk/src/air.rs): `air.vertex`/`air.fragment` meta verisinden giriş noktası yansıması (tampon/doku/sampler slotları, vertex girişleri, `user(TEXCOORDn)` varying'leri, render target'lar) ve SPIR-V 1.3 üretimi. Tamponlar runtime-array sarmalı `StorageBuffer` (Metal düzeni `Offset`/`ArrayStride` ile), `half` gerçek `Float16`, çok bloklu CFG'ler (döngüler dahil) döngü+switch durum makinesiyle yapılandırılmış akışa çevriliyor; AIR intrinsic'leri GLSL.std.450 ve görüntü işlemlerine eşleniyor; Metal'in Y-yukarı clip uzayı çevriliyor. Descriptor düzeni: set 0 vertex, set 1 fragment; doku `slot`, sampler `32+slot`, tampon `48+slot`, constexpr sampler `80+n`.
+- Vulkan cihazı artık `shaderFloat16`, 16/8-bit depolama ve sürücünün sunduğu diğer özelliklerle açılıyor.
+- `gpu::create_air_pipeline`: çevrilmiş shader'lardan gerçek Vulkan pipeline'ı kuruyor.
+- Sonuç: **1.863/1.869 shader çevriliyor, bunların 1.862'si MoltenVK→Metal sürücüsünde pipeline olarak derleniyor (%99,6).** Desteklenmeyenler: yazılabilir dokular (3), `air.atomic` (1), `get_num_mip_levels` (1), yeniden yorumlanan pointer üzerinden GEP (1); derlenmeyen 1 shader SPIRV-Cross'ta "Invalid bit width" veriyor.
+- Sınırlar: constexpr sampler durum kelimesi (`i64`) henüz çözülmüyor; çeviri henüz çalışma zamanına bağlı değil (çizimler hâlâ Faz 5.26'daki GPU rasterizasyon yolundan geçiyor). Sıradaki adım: Metal render pipeline state → AIR pipeline, tampon/doku/sampler bağlama, vertex descriptor formatları, derinlik/stencil ve blend durumları.
+
+### Faz 5.28 — Çevrilmiş shader'larla gerçek çizim (**Tamamlandı, ilk sürüm**)
+- [`gpu/air_exec.rs`](../rust/crates/pear-metal-vk/src/gpu/air_exec.rs): Metal çizimleri artık oyunun kendi shader'larıyla (AIR→SPIR-V) Vulkan'da çalışıyor. Çizimler encoder başına kaydediliyor (kaynaklar çizim anında, tampon içerikleri Metal'deki gibi yürütme anında), `endEncoding`'de tek render pass olarak yürütülüyor. Pipeline durumu (vertex descriptor, ek formatları, blend, write mask), depth/stencil durumu, sampler'lar, cull/winding, scissor, instancing ve indexed çizimler eşleniyor.
+- Render hedefleri GPU'da gerçek formatlarında (RG11B10F, RGB10A2, RGBA16F, R32F, sRGB…) tutuluyor; derinlik/stencil yalnız GPU'da. 8-bit ve RGBA16F hedefler CPU'ya geri okunuyor; diğerleri CPU okuyucusu (blit, `getBytes`) geldiğinde talep üzerine eşitleniyor. Aynı depoyu paylaşan doku görünümleri tek GPU görüntüsünde (`MUTABLE_FORMAT`) birleşiyor.
+- `objc_metal`: şimdiye kadar no-op olan encoder setter'ları (fragment tampon/byte, sampler, vertex doku, depth-stencil, cull, winding, scissor, aralıklı setter'lar, instanced çizimler) ve sampler/depth-stencil nesneleri gerçekten kaydediliyor. Descriptor sınıflarına `dealloc` eklendi: önceden serbest kalan descriptor'ın adresini alan yeni nesne eski ekleri devralıyordu.
+- Constexpr sampler kelimesi gözlemle çözüldü (bit 0–8 adres modları, 9–14 filtreler). Unity'nin çalışma zamanında MSL kaynağından derlediği `mtlClear*` shader'ları için yerleşik SPIR-V eklendi.
+- Sonuç (Mac, MoltenVK → Apple GPU): Genshin'in ertelenmiş render zinciri (G-buffer, aydınlatma, yarım çözünürlüklü bulanıklık piramidi, kompozit, UI) gerçek shader'larla çalışıyor; başlık ekranında 3D sahne bulanık arka plan olarak, diyalog üstte doğru çiziliyor. 450 kare 43 sn. Yalnızca kaynaktan derlenen tek bir `xlatMtlMain` pipeline'ı eski yola düşüyor.
+- Hata ayıklama: `PEAR_AIR=0` (eski yol), `PEAR_GPU_TRACE=1`, `PEAR_AIR_DRAWS=1`, `PEAR_AIR_DUMP_DIR` + `PEAR_AIR_DUMP_FROM` (ara hedef dökümleri), `PEAR_MSL_DUMP_DIR` (çalışma zamanı MSL kaynakları), `PEAR_BLIT_TRACE=1`.
+- Sınırlar: MSL kaynak derleyicisi yok (87 kaynak kütüphane); sıkıştırılmış dokuların bir kısmı çözülmüyor (aşırı parlak/bloklu yüzeyler); her pass senkron gönderilip bekleniyor ve renk hedefleri her pass'te geri okunuyor; MSAA, depth bias, mip seviyeleri, compute yok; Linux'ta gerçek sürücüyle denenmedi.
+
+### Faz 5.29 — Katmanlı dokular ve tembel geri okuma (**Tamamlandı**)
+- Doku deposu artık tüm dizi katmanlarını ve cube yüzlerini tutuyor (`arrayLength`, cube için 6, 3D için derinlik). `replaceRegion:…slice:` ve buffer→doku blit'leri doğru katmana/düzleme yazıyor; önceden tüm yüzler katman 0'ı eziyordu. Staging tamponundan yalnızca gereken bayt kopyalanıyor (önceden tüm tampon).
+- GPU'da cube/dizi dokuları gerçek katmanlarıyla yükleniyor; görünümler doğru katman sayısıyla oluşturuluyor.
+- Renk hedefleri artık her pass'te CPU'ya geri okunmuyor: GPU'da "kirli" işaretleniyor ve yalnızca bir CPU okuyucusu/yazıcısı (sunum, blit, `getBytes`, `replaceRegion`, yedek rasterizer) geldiğinde eşitleniyor; CPU tarafı tam temizleme GPU kopyasını geçersiz kılıyor.
+- Genshin 450 kare: 43 sn → **40 sn**, CPU zamanı 18,7 sn → **11,6 sn**; kare içeriği aynı. Testler: macOS 109/109, Linux 125/125.
+
+## 3b. Linux'ta Tam Uyumluluk İçin Kalan Yol (2026-11-29)
+
+| Alan | Durum | Kalan iş |
+| --- | --- | --- |
+| Yükleyici, Darwin ABI, libSystem, Mach, CommonCrypto, Swift, libc++ string ABI | **Genshin için tamam** (Linux'ta 0 eksik sembol, 0 string-ABI riski, macOS ile aynı açılış) | Diğer IPA'lar Linux'ta `--list-host-passthrough` ile ölçülmeli; her yeni uygulama yeni Darwin/libc++ girişleri getirebilir |
+| Ağ (HTTPS, dispatch) | **Çalışıyor** (`query_region_list` 200 OK) | Oyun sunucusu `retcode = -1` döndürüyor (istemci 7.2.0 reddi): giriş ve `query_cur_region` için güncel bir IPA gerekli. Oyun içi UDP/KCP trafiği (soket çevirisi) henüz sınanmadı |
+| Grafik | **Oyunun kendi shader'larıyla GPU çizimi (Vulkan)** (Faz 5.26–5.28): Genshin başlık ekranı 3D sahnesiyle doğru | Performans (senkron pass'ler, her pass'te geri okuma, büyük tampon kopyaları); sıkıştırılmış dokular (PVRTC/ETC2/EAC/BC ve Vulkan'ın yerel ASTC'si); MSL kaynak derleme; MSAA, mip'ler, compute; doğrudan swapchain sunumu; Linux'ta gerçek Vulkan sürücüsüyle doğrulama |
+| Girdi | X11 fare → dokunma eşlemesi var | Uçtan uca doğrulanmadı; klavye/metin girişi, çoklu dokunma, Linux gamepad yolu eksik |
+| Ses | Doğrulanmadı | AudioToolbox/AVAudio çıkışının Linux backend'i (ALSA/PulseAudio) incelenmeli |
+| Pencere sistemi | X11 çalışıyor | Wayland yüzeyi yalnızca iskelet; HiDPI, yeniden boyutlandırma, tam ekran |
+| Bilinçli olarak desteklenmeyen | — | Mach istisna iletimi (crash reporter'lar), `getcontext`, `fork` (iOS gibi EPERM), `SecKeyCreateRandomKey`, `SecTrust` sertifika ayrıştırma |
+| Kaynak | 4 GB ile çalışıyor | 1 GB'ta OOM; bellek ayak izi incelenebilir |
+
+Özet: işletim sistemi/ABI katmanı Genshin için Linux'ta macOS ile eşit noktada. Oynanabilirlik için kalan işin büyük kısmı **GPU (Vulkan + shader çevirisi + doku çözücüleri)**, ardından **girdi ve ses**; içerik tarafında güncel bir istemci gerekiyor.
+
 ---
 
 ## 4. Lisans ve Temiz Oda Uyumu ([independent-runtime.md](independent-runtime.md))

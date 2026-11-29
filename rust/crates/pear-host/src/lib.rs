@@ -223,6 +223,11 @@ pub trait HostPlatform: Send + Sync {
     /// A screen reader (VoiceOver on macOS) is running.
     fn screen_reader_running(&self) -> bool;
 
+    /// Shows a CPU-rendered frame (`width`×`height`, BGRA8, tightly packed) in
+    /// the window hosting `layer`. Used when no GPU swapchain is available.
+    /// May be called from any thread; hosts marshal to their UI thread.
+    fn present_pixels(&self, _layer: LayerRef, _width: u32, _height: u32, _bgra: &[u8]) {}
+
     /// Runs the main loop; `did_finish_launching` runs once the host is ready.
     /// Returns only on hosts whose loop ends (tests); a real host terminates
     /// the process from its loop.

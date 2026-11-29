@@ -12,6 +12,27 @@
   classes). Genshin Impact reports 0 missing symbols on Linux and boots to the
   Unity engine with Metal rendering. `--list-host-passthrough`,
   `PEAR_CALL_TRACE` and related knobs help find the remaining differences.
+- Metal: textures keep all array slices and cube faces (uploads honour
+  `slice`); GPU render targets are copied back to the CPU only when a CPU
+  reader needs them.
+- Metal: draws execute the game's own shaders on Vulkan (`gpu/air_exec.rs`):
+  real-format GPU render targets, depth/stencil, blending, samplers and
+  instancing. Encoder state that used to be ignored (fragment buffers,
+  samplers, depth-stencil, cull, scissor) is recorded, and Metal descriptor
+  objects no longer inherit stale properties after address reuse.
+- Metal: clean-room LLVM bitcode reader and AIR → SPIR-V translator
+  (`bitcode.rs`, `air.rs`). 1,863 of Genshin Impact's 1,869 shaders
+  translate and 1,862 compile into Vulkan pipelines on MoltenVK. The
+  Vulkan device enables `shaderFloat16` and 16/8-bit storage.
+- Metal: draws are rasterized on the GPU through Vulkan when a device is
+  available (`gpu.rs`), batched per render encoder with GPU-resident source
+  textures; the CPU rasterizer remains the fallback. The Vulkan loader
+  accepts portability drivers such as MoltenVK (`PEAR_VULKAN_LIB`,
+  `PEAR_GPU=0`, `PEAR_GPU_TRACE=1`).
+- Linux: CPU-rendered frames are shown in the X11 window when no Vulkan
+  swapchain is available (`HostPlatform::present_pixels`), and
+  `--list-host-passthrough` reports libc++ imports that would bind to the
+  host's standard-layout `std::string`.
 - Security: `SecKey` performs real RSA (PKCS#1/SPKI/PKCS#8 keys, PKCS#1 v1.5
   and OAEP encryption, PKCS#1 v1.5 signatures) instead of copying data and
   accepting every signature. Genshin's 4204 after dispatch is the server
